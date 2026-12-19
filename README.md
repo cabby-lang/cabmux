@@ -5,8 +5,24 @@ shells in panes, tiled the way [Cabpatch](https://github.com/cabby-lang/cabpatch
 tiles windows, for an SSH session (or any terminal). By Thomas Paul Whalan.
 
 ```
-cabmux            a shell in a pane; more as you ask for them
+cabmux                 the session "main": attached to, or started
+cabmux new [NAME]      a new session (named, or numbered: 1, 2...)
+cabmux attach [NAME]   attached to one (a for short; the only one there is, or main)
+cabmux ls              the sessions there are
+cabmux kill NAME       a session ended, its shells with it
 ```
+
+**Sessions outlive their terminal.** A session's shells belong to a
+server that cabmux starts in the background, on its own: close the
+terminal, or lose the SSH connection, and they carry on, programs still
+running. **Ctrl+B d** detaches on purpose. `cabmux` (or `cabmux attach`)
+picks up where you were, at the new terminal's size. Attaching from a
+second terminal takes the session over (the first is told it's attached
+elsewhere). The session ends when its last shell does, or with Ctrl+B Q
+or `cabmux kill`.
+
+The sockets are in `$XDG_RUNTIME_DIR/cabmux` (or `$CABMUX_DIR`), a folder
+that's yours alone: no one else on the computer can reach your shells.
 
 **Smart tiling**, as Cabpatch's: a new pane splits the one you're in along
 its longest side (side by side if it's wider than it looks tall, one above
@@ -31,6 +47,7 @@ panes have every other key, and Alt stays Cabpatch's.
 | z | the pane the whole screen (again: back) |
 | + and - | the pane bigger, smaller |
 | 1 … 9 | a workspace (with Shift: the pane moved there) |
+| d | detached: the session carries on |
 | ? | the keys |
 | Q | cabmux ended, every pane with it |
 | Ctrl+B | Ctrl+B itself, to the program |
@@ -38,6 +55,11 @@ panes have every other key, and Alt stays Cabpatch's.
 A pane closes by itself when its shell ends (`exit`); the last one ends cabmux.
 
 ## How it works
+
+The cabmux in your terminal only passes on the keys and the terminal's
+size, and writes what the session's server sends; the server (`cabmux
+--server NAME`, started with `setsid`, so no terminal's going ends it)
+has the shells and draws. They talk through the session's socket.
 
 Each pane is a terminal of its own: a shell in a pseudo-terminal
 (Cabby's `processes`, `in_terminal`), read without waiting
@@ -60,6 +82,5 @@ make test      # cabmux run in a terminal of its own, keys typed in, what it dra
 
 ## Still to come
 
-Detaching and attaching again (a session that outlives the SSH
-connection, as tmux's); the mouse (a click into a pane, a drag on a
+The mouse (a click into a pane, a drag on a
 line); scrolling back through a pane; copying.
