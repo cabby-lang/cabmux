@@ -1,0 +1,839 @@
+// cabmux.cby -- cabmux: tiling in a terminal, for an SSH session (or any
+// terminal): shells in panes, tiled as Cabpatch tiles windows (smart: a
+// new pane splits the one you're in along its longest side; tabs and
+// stacked too), with workspaces, and a line along the bottom.
+//
+//	cabmux            a shell, in a pane of its own; more as they're asked for
+//
+// The keys are after Ctrl+B (as tmux's), so the programs in the panes have
+// every other key (and Alt stays Cabpatch's):
+//
+//	Ctrl+B Enter      a new pane (c too)
+//	Ctrl+B b, v       the next one beside this one, or below it
+//	Ctrl+B arrows     the pane that way (h j k l too)
+//	Ctrl+B x          the pane closed (its program ended)
+//	Ctrl+B w, s       tabs, or stacked (again: a split again)
+//	Ctrl+B m          the pane the master: half the screen, on the left
+//	Ctrl+B z          the pane the whole screen (again: back)
+//	Ctrl+B + -        the pane bigger, smaller (its share of its split)
+//	Ctrl+B 1 … 9      workspace 1 to 9 (Shift: the pane moved there)
+//	Ctrl+B ?          these keys
+//	Ctrl+B Q          cabmux ended, every pane with it
+//	Ctrl+B Ctrl+B     Ctrl+B, to the program
+//
+// Each pane is a terminal of its own (Cabemu's screen.cby reads what its
+// program prints); what's drawn is put together cell by cell, and only
+// the cells that changed are written to the terminal.
+
+use processes
+use events
+use dates
+use shell
+use local term
+use local screen
+use local tiling
+
+const int SPACES = 9
+const int PREFIX = 2               // Ctrl+B
+
+// Catppuccin Mocha's, as Cabpatch's Cabby style has them (as 0xRRGGBB, truecolor)
+const int C_TEXT = 0x1cdd6f4
+const int C_SUBTEXT = 0x1a6adc8
+const int C_FAINT = 0x16c7086
+const int C_BORDER = 0x1313244
+const int C_ACCENT = 0x189b4fa
+const int C_BAR = 0x1181825
+const int C_ON_ACCENT = 0x111111b
+
+// a pane: a program in a terminal of its own, Cols by Rows
+object pane {
+	int Id
+	int Space                    // its workspace, 1 to 9
+	process P
+	screen S
+	int X                        // where it's drawn, and how big
+	int Y
+	int Cols
+	int Rows
+	bool Hidden                  // behind another, in tabs
+
+	void open int Columns, int Height {
+		Cols = Columns
+		Rows = Height
+		S.start Columns, Height
+		P.in_terminal Columns, Height
+		str Shell = shell.has("SHELL") && shell.get("SHELL").length > 0 ? shell.get("SHELL") : "sh"
+		P.start "exec " + Shell + " -i"
+	}
+
+	// what its program's printed, read; true if there was some
+	bool take {
+		str Got = P.read_output_now
+		if Got.length == 0 {
+			return false
+		}
+		S.feed Got
+		// (what it asked of the terminal: where's the cursor? answered)
+		list str Answers = S.Answers.copy
+		S.Answers.clear
+		for A in Answers {
+			P.write A
+		}
+		S.Events.clear
+		return true
+	}
+
+	void fit int Columns, int Height {
+		if Columns < 1 || Height < 1 || (Columns == Cols && Height == Rows) {
+			return
+		}
+		Cols = Columns
+		Rows = Height
+		S.resize Columns, Height
+		P.resize Columns, Height
+	}
+
+	str title const {
+		return S.Title.length > 0 ? S.Title : "shell"
+	}
+}
+
+object cabmux {
+	list pane Panes
+	int Focused                  // the pane with the keys (its id; 0: none)
+	int NextId
+	int Space = 1
+	int Next                     // where the next pane goes, said beforehand (1 left, 2 right, 3 up, 4 down)
+	bool Prefix                  // Ctrl+B pressed: the next key is cabmux's
+	bool Help                    // the keys shown
+	int Zoomed                   // a pane the whole screen (its id; 0: none)
+	bool Done
+	int W                        // the terminal's size
+	int H
+	// the frame, cell by cell (H rows of W): as it's put together, and as last written
+	list str Ch
+	list int Fg
+	list int Bg
+	list int Fl
+	list str WasCh
+	list int WasFg
+	list int WasBg
+	list int WasFl
+	bool Dirty
+	int FocusTop                 // (the focused pane's top, its tabs' bar's if it has one)
+	bool Whole                   // the next frame written whole (the size changed)
+	str Clock
+	timer Tick
+
+	void begin {
+		list int Size = term.size
+		W = Size[0]
+		H = Size[1]
+		tiling.set_tab_high 1
+		tiling.set_cell_aspect 2
+		new_pane
+		Tick.on_tick tick
+		Tick.every time.milliseconds(15)
+		Whole = true
+		Dirty = true
+	}
+
+	// ---- the panes
+
+	int index_of int Id const {
+		for i in Panes.length {
+			if Panes[i].Id == Id {
+				return (int)i
+			}
+		}
+		return -1
+	}
+
+	// a new pane, beside the focused one (where `next` says, or as the
+	// smart layout has it), with the keys
+	void new_pane {
+		NextId += 1
+		pane New
+		New.Id = NextId
+		New.Space = Space
+		int Way = AUTO
+		bool Before = false
+		if Next != 0 {
+			Way = Next <= 2 ? ACROSS : DOWN
+			Before = Next == 1 || Next == 3
+			Next = 0
+		}
+		tiling.add Space, New.Id, Focused, Way, Before
+		Zoomed = 0
+		layout
+		tile T = tile_of New.Id
+		New.open T.Width > 0 ? T.Width : W, T.Height > 0 ? T.Height : H - 1
+		Panes.add New
+		Focused = NextId
+		layout
+	}
+
+	void close_pane int Id {
+		int I = index_of Id
+		if I < 0 {
+			return
+		}
+		Panes[I].P.stop
+		tiling.forget Id
+		Panes.remove_at I
+		if Zoomed == Id {
+			Zoomed = 0
+		}
+		if Focused == Id {
+			Focused = 0
+			list int Here = tiling.windows Space
+			if Here.length > 0 {
+				Focused = Here[0]
+			}
+		}
+		if Panes.length == 0 {
+			Done = true
+			return
+		}
+		layout
+	}
+
+	// where a pane goes now (0 wide: not on show)
+	tile tile_of int Id {
+		tile None
+		list int Ws = tiling.windows Space
+		list tile Ts = laid_out
+		for i in Ws.length {
+			if Ws[i] == Id && i < Ts.length {
+				return Ts[i]
+			}
+		}
+		return None
+	}
+
+	// the workspace's panes laid out: the whole terminal less the line along
+	// the bottom, a cell between them (and round them) for their lines
+	list tile laid_out {
+		tile Area
+		Area.Width = W
+		Area.Height = H - 1
+		return tiling.smart Space, Area, 1
+	}
+
+	// each pane where it goes, and its terminal that size
+	void layout {
+		list int Ws = tiling.windows Space
+		list tile Ts = laid_out
+		for i in Panes.length {
+			Panes[i].Hidden = true
+		}
+		for i in Ws.length {
+			int I = index_of Ws[i]
+			if I < 0 || i >= Ts.length {
+				continue
+			}
+			tile T = Ts[i]
+			if Zoomed == Ws[i] {
+				T.X = 0
+				T.Y = 0
+				T.Width = W
+				T.Height = H - 1
+			}
+			Panes[I].X = T.X
+			Panes[I].Y = T.Y
+			Panes[I].Hidden = tiling.hidden(Space, Ws[i]) || (Zoomed != 0 && Zoomed != Ws[i])
+			Panes[I].fit T.Width, T.Height
+		}
+		Dirty = true
+	}
+
+	// the pane that way from the focused one (0: none)
+	int toward const str &Way {
+		int I = index_of Focused
+		if I < 0 {
+			return 0
+		}
+		// (in tabs: the next tab that way first)
+		int G = tiling.group_of Space, Focused
+		if G != 0 {
+			bool Stacked = tiling.style_of(G) == STACKED
+			int Step = 0
+			if !Stacked && (Way == "left" || Way == "right") {
+				Step = Way == "left" ? -1 : 1
+			} else if Stacked && (Way == "up" || Way == "down") {
+				Step = Way == "up" ? -1 : 1
+			}
+			int Tab = Step == 0 ? 0 : tiling.tab_step(Space, Focused, Step)
+			if Tab != 0 {
+				return Tab
+			}
+		}
+		double Cx = (double)Panes[I].X + (double)Panes[I].Cols / 2.0
+		double Cy = (double)Panes[I].Y + (double)Panes[I].Rows / 2.0
+		int Best = 0
+		double BestScore = 0.0
+		for P in Panes {
+			if P.Space != Space || P.Hidden || P.Id == Focused {
+				continue
+			}
+			double Dx = (double)P.X + (double)P.Cols / 2.0 - Cx
+			double Dy = (double)P.Y + (double)P.Rows / 2.0 - Cy
+			double Along = Way == "left" ? -Dx : Way == "right" ? Dx : Way == "up" ? -Dy : Dy
+			double Aside = Way == "left" || Way == "right" ? Dy : Dx
+			if Along <= 0.5 {
+				continue
+			}
+			double Score = Along + 2.0 * (Aside < 0.0 ? -Aside : Aside)
+			if Best == 0 || Score < BestScore {
+				Best = P.Id
+				BestScore = Score
+			}
+		}
+		return Best
+	}
+
+	void focus int Id {
+		if Id == 0 {
+			return
+		}
+		if tiling.show Space, Id {
+			layout
+		}
+		Focused = Id
+		Dirty = true
+	}
+
+	void show_space int N {
+		if N == Space || N < 1 || N > SPACES {
+			return
+		}
+		Space = N
+		Zoomed = 0
+		list int Here = tiling.windows Space
+		Focused = Here.length > 0 ? Here[0] : 0
+		if Focused == 0 {
+			new_pane
+		}
+		layout
+	}
+
+	void move_to int N {
+		int I = index_of Focused
+		if I < 0 || N == Space || N < 1 || N > SPACES {
+			return
+		}
+		tiling.remove Space, Focused
+		Panes[I].Space = N
+		tiling.add N, Focused, tiling.last(N), AUTO, false
+		list int Here = tiling.windows Space
+		Focused = Here.length > 0 ? Here[0] : 0
+		if Focused == 0 {
+			new_pane
+		}
+		layout
+	}
+
+	// ---- the keys
+
+	void typed const str &Keys {
+		long i = 0
+		while i < Keys.length {
+			char Ch = Keys[i]
+			if Prefix {
+				Prefix = false
+				// (an escape sequence: an arrow)
+				if Ch == '\e' && i + 2 < Keys.length && Keys[i + 1] == '[' {
+					char A = Keys[i + 2]
+					i += 3
+					str Way = A == 'A' ? "up" : A == 'B' ? "down" : A == 'C' ? "right" : A == 'D' ? "left" : ""
+					if Way.length > 0 {
+						focus toward(Way)
+					}
+					continue
+				}
+				command Ch
+				i++
+				continue
+			}
+			if (int)Ch == PREFIX {
+				Prefix = true
+				Help = false
+				Dirty = true
+				i++
+				continue
+			}
+			// the rest, to the focused pane's program, up to the next Ctrl+B
+			long From = i
+			while i < Keys.length && (int)Keys[i] != PREFIX {
+				i++
+			}
+			str Part = Keys[From to i - 1]
+			send Part
+		}
+	}
+
+	// keys to the focused pane: its arrows as it wants them (ESC O A, when it's asked: vim)
+	void send const str &Keys {
+		int I = index_of Focused
+		if I < 0 {
+			return
+		}
+		str Out = Keys.copy
+		if Panes[I].S.AppCursor {
+			Out = Out.replace("\e[A", "\eOA").replace("\e[B", "\eOB").replace("\e[C", "\eOC").replace "\e[D", "\eOD"
+		}
+		Panes[I].P.write Out
+	}
+
+	void command char Ch {
+		Dirty = true
+		if Ch == '\r' || Ch == 'c' {
+			new_pane
+		} else if Ch == 'b' {
+			Next = Next == 2 ? 0 : 2
+		} else if Ch == 'v' {
+			Next = Next == 4 ? 0 : 4
+		} else if Ch == 'h' {
+			focus toward("left")
+		} else if Ch == 'j' {
+			focus toward("down")
+		} else if Ch == 'k' {
+			focus toward("up")
+		} else if Ch == 'l' {
+			focus toward("right")
+		} else if Ch == 'x' {
+			close_pane Focused
+		} else if Ch == 'w' || Ch == 's' {
+			if Focused != 0 {
+				tiling.make_tabs Space, Focused, Ch == 'w' ? TABS : STACKED
+				layout
+			}
+		} else if Ch == 'm' {
+			tiling.promote Space, Focused
+			layout
+		} else if Ch == 'z' {
+			Zoomed = Zoomed == Focused ? 0 : Focused
+			layout
+		} else if Ch == '+' || Ch == '=' {
+			tiling.grow Space, Focused, 0.05
+			layout
+		} else if Ch == '-' {
+			tiling.grow Space, Focused, -0.05
+			layout
+		} else if Ch >= '1' && Ch <= '9' {
+			show_space (int)Ch - (int)'0'
+		} else if Ch == '?' {
+			Help = !Help
+		} else if Ch == 'Q' {
+			Done = true
+		} else if (int)Ch == PREFIX {
+			send "\x02"
+		} else {
+			// (Shift and a number, on a US keyboard: the pane moved there)
+			str Shifted = "!@#$%^&*("
+			long At = Shifted.find Ch
+			if At >= 0 {
+				move_to (int)At + 1
+			}
+		}
+	}
+
+	// ---- every moment: what's typed, what's printed, the size; drawn if it's changed
+
+	void tick {
+		str Keys = term.read
+		if Keys.length > 0 {
+			typed Keys
+		}
+		for i in Panes.length {
+			if Panes[i].take {
+				Dirty = true
+			}
+		}
+		// (a pane whose program's ended: closed)
+		int Ended = 0
+		for i in Panes.length {
+			if !Panes[i].P.is_running && Ended == 0 {
+				Ended = Panes[i].Id
+			}
+		}
+		if Ended != 0 {
+			close_pane Ended
+		}
+		list int Size = term.size
+		if Size[0] != W || Size[1] != H {
+			W = Size[0]
+			H = Size[1]
+			Whole = true
+			layout
+		}
+		str Now = dates.now.format "hh:mm"
+		if Now != Clock {
+			Clock = Now
+			Dirty = true
+		}
+		if Done {
+			events.stop
+			return
+		}
+		if Dirty {
+			draw
+			Dirty = false
+		}
+	}
+
+	// ---- drawing: the frame put together, then the cells that changed written
+
+	void clear_frame {
+		long N = (long)W * (long)H
+		if Ch.length != N {
+			Ch.clear
+			Fg.clear
+			Bg.clear
+			Fl.clear
+			for i in N {
+				Ch.add " "
+				Fg.add -1
+				Bg.add -1
+				Fl.add 0
+			}
+			Whole = true
+		} else {
+			for i in N {
+				Ch[i] = " "
+				Fg[i] = -1
+				Bg[i] = -1
+				Fl[i] = 0
+			}
+		}
+	}
+
+	void put int X, int Y, const str &C, int F, int B, int Flags {
+		if X < 0 || Y < 0 || X >= W || Y >= H {
+			return
+		}
+		long At = (long)Y * (long)W + (long)X
+		Ch[At] = C.copy
+		Fg[At] = F
+		Bg[At] = B
+		Fl[At] = Flags
+	}
+
+	// text from X along row Y, cut at Most cells
+	int text int X, int Y, const str &T, int F, int B, int Most {
+		int Col = X
+		long i = 0
+		while i < T.length && Col < X + Most {
+			// (a character's UTF-8 bytes together)
+			long Len = 1
+			int First = (int)T[i] & 255
+			if First >= 240 {
+				Len = 4
+			} else if First >= 224 {
+				Len = 3
+			} else if First >= 192 {
+				Len = 2
+			}
+			long End = i + Len - 1 < T.length ? i + Len - 1 : T.length - 1
+			str One = T[i to End]
+			put Col, Y, One, F, B, 0
+			Col++
+			i += Len
+		}
+		return Col
+	}
+
+	void draw {
+		clear_frame
+		// each pane's cells; the lines round them marked
+		list bool Line
+		for i in (long)W * (long)H {
+			Line.add false
+		}
+		for i in Panes.length {
+			if Panes[i].Space != Space || Panes[i].Hidden {
+				continue
+			}
+			draw_pane (int)i
+			if Zoomed == 0 {
+				int Px = Panes[i].X
+				int Py = Panes[i].Y
+				int Pw = Panes[i].Cols
+				int Ph = Panes[i].Rows
+				// (in tabs: round its bar too)
+				int G = tiling.group_of Space, Panes[i].Id
+				if G != 0 {
+					tile Bar = tiling.bar_of G
+					Ph += Py - Bar.Y
+					Py = Bar.Y
+				}
+				for X in Px - 1 to Px + Pw {
+					mark Line, X, Py - 1
+					mark Line, X, Py + Ph
+				}
+				for Y in Py - 1 to Py + Ph {
+					mark Line, Px - 1, Y
+					mark Line, Px + Pw, Y
+				}
+			}
+		}
+		draw_lines Line
+		draw_tabs
+		draw_bottom
+		if Help {
+			draw_help
+		}
+		write_frame
+	}
+
+	void mark list bool &Line, int X, int Y const {
+		if X >= 0 && Y >= 0 && X < W && Y < H - 1 {
+			Line[(long)Y * (long)W + (long)X] = true
+		}
+	}
+
+	void draw_pane int I {
+		int Px = Panes[I].X
+		int Py = Panes[I].Y
+		int Pw = Panes[I].Cols
+		for R in Panes[I].Rows {
+			long Index = Panes[I].S.index_of R
+			if Index < 0 || Index >= Panes[I].S.Lines.length {
+				continue
+			}
+			row Row = Panes[I].S.Lines[Index].copy
+			for C in Pw {
+				if C >= Row.Chars.length {
+					break
+				}
+				str Cell = Row.Chars[C].length > 0 ? Row.Chars[C].copy : " "
+				put Px + C, Py + R, Cell, Row.Fg[C], Row.Bg[C], Row.Flags[C]
+			}
+		}
+	}
+
+	// the lines between panes, each cell joined to its neighbours (│ ─ ┼ ├ …);
+	// round the focused pane, the accent
+	void draw_lines const list bool &Line {
+		int F = index_of Focused
+		// (the focused pane's top: its tabs' bar's, if it's in tabs)
+		FocusTop = F >= 0 ? Panes[F].Y : 0
+		int G = F >= 0 ? tiling.group_of(Space, Focused) : 0
+		if G != 0 {
+			tile Bar = tiling.bar_of G
+			FocusTop = Bar.Y
+		}
+		for Y in H - 1 {
+			for X in W {
+				if !Line[(long)Y * (long)W + (long)X] {
+					continue
+				}
+				bool Up = Y > 0 && Line[(long)(Y - 1) * (long)W + (long)X]
+				bool Down = Y < H - 2 && Line[(long)(Y + 1) * (long)W + (long)X]
+				bool Left = X > 0 && Line[(long)Y * (long)W + (long)(X - 1)]
+				bool Right = X < W - 1 && Line[(long)Y * (long)W + (long)(X + 1)]
+				put X, Y, joined(Up, Down, Left, Right), C_BORDER, -1, 0
+				if F >= 0 && Zoomed == 0 {
+					int Top = FocusTop
+					bool Round = X >= Panes[F].X - 1 && X <= Panes[F].X + Panes[F].Cols && Y >= Top - 1 && Y <= Panes[F].Y + Panes[F].Rows
+					if Round && !Panes[F].Hidden {
+						Fg[(long)Y * (long)W + (long)X] = C_ACCENT
+					}
+				}
+			}
+		}
+	}
+
+	str joined bool Up, bool Down, bool Left, bool Right {
+		int K = (Up ? 8 : 0) + (Down ? 4 : 0) + (Left ? 2 : 0) + (Right ? 1 : 0)
+		list str Shapes = {" ", "─", "─", "─", "│", "╭", "╮", "┬", "│", "╰", "╯", "┴", "│", "├", "┤", "┼"}
+		return Shapes[K].copy
+	}
+
+	// tabs' bars: each tab's title, the shown one lit
+	void draw_tabs {
+		for G in tiling.groups Space {
+			tile Bar = tiling.bar_of G
+			list int Ids = tiling.members G
+			int Shown = tiling.shown_of G
+			bool Stacked = tiling.style_of(G) == STACKED
+			int N = (int)Ids.length
+			int Each = Stacked ? 1 : Bar.Width / (N > 0 ? N : 1)
+			for i in N {
+				int I = index_of Ids[i]
+				str T = I >= 0 ? Panes[I].title : "?"
+				bool Lit = Ids[i] == Shown
+				int Bx = Stacked ? Bar.X : Bar.X + i * Each
+				int By = Stacked ? Bar.Y + i : Bar.Y
+				int Bw = Stacked ? Bar.Width : Each
+				int Back = Lit ? (Ids[i] == Focused ? C_ACCENT : C_BORDER) : C_BAR
+				int Ink = Lit && Ids[i] == Focused ? C_ON_ACCENT : Lit ? C_TEXT : C_SUBTEXT
+				for X in Bw {
+					put Bx + X, By, " ", Ink, Back, 0
+				}
+				text Bx + 1, By, T, Ink, Back, Bw - 2
+			}
+		}
+	}
+
+	// the line along the bottom: the workspaces, the pane's title, Ctrl+B said, the time
+	void draw_bottom {
+		int Y = H - 1
+		for X in W {
+			put X, Y, " ", C_TEXT, C_BAR, 0
+		}
+		int X = 1
+		for N in 1 to SPACES {
+			bool Has = false
+			for P in Panes {
+				if P.Space == N {
+					Has = true
+				}
+			}
+			if !Has && N != Space {
+				continue
+			}
+			bool On = N == Space
+			X = text(X, Y, " " + N.text + " ", On ? C_ON_ACCENT : C_SUBTEXT, On ? C_ACCENT : C_BAR, 3) + 1
+		}
+		int I = index_of Focused
+		str Title = I >= 0 ? Panes[I].title : ""
+		X = text(X + 1, Y, Title, C_TEXT, C_BAR, W / 2) + 2
+		list str Nexts = {"", "next: left", "next: right", "next: up", "next: down"}
+		if Next != 0 {
+			X = text(X, Y, Nexts[Next], C_ACCENT, C_BAR, 12) + 2
+		}
+		// (plain letters: as long as it's wide)
+		str Right = (Prefix ? "Ctrl+B ...  " : "Ctrl+B ? keys  ") + Clock + " "
+		int Rw = (int)Right.length
+		text W - Rw, Y, Right, Prefix ? C_ACCENT : C_FAINT, C_BAR, Rw
+	}
+
+	void draw_help {
+		list str Keys = {"Enter  a new pane", "b v    the next beside, or below", "arrows the pane that way (h j k l)", "x      the pane closed", "w s    tabs, or stacked", "m      the master: half the screen", "z      the whole screen, and back", "+ -    bigger, smaller", "1 … 9  a workspace (Shift: moved there)", "Q      cabmux ended", "Ctrl+B Ctrl+B to the program"}
+		int Bw = 44
+		int Bh = (int)Keys.length + 4
+		int Bx = (W - Bw) / 2
+		int By = (H - Bh) / 2
+		for Y in Bh {
+			for X in Bw {
+				put Bx + X, By + Y, " ", C_TEXT, C_BAR, 0
+			}
+		}
+		text Bx + 2, By + 1, "After Ctrl+B:", C_ACCENT, C_BAR, Bw - 4
+		for i in Keys.length {
+			text Bx + 2, By + 3 + (int)i, Keys[i], C_TEXT, C_BAR, Bw - 4
+		}
+	}
+
+	// a color as escape codes: the default, the palette's, or truecolor
+	str sgr_color int C, bool Back {
+		if C < 0 {
+			return Back ? "49" : "39"
+		}
+		if C >= 0x1000000 {
+			int V = C - 0x1000000
+			return (Back ? "48;2;" : "38;2;") + ((V >> 16) & 255).text + ";" + ((V >> 8) & 255).text + ";" + (V & 255).text
+		}
+		if C < 8 {
+			return ((Back ? 40 : 30) + C).text
+		}
+		if C < 16 {
+			return ((Back ? 100 : 90) + C - 8).text
+		}
+		return (Back ? "48;5;" : "38;5;") + C.text
+	}
+
+	str sgr int F, int B, int Flags {
+		str Out = "\e[0"
+		if (Flags & BOLD) != 0 {
+			Out += ";1"
+		}
+		if (Flags & DIM) != 0 {
+			Out += ";2"
+		}
+		if (Flags & ITALIC) != 0 {
+			Out += ";3"
+		}
+		if (Flags & UNDERLINE) != 0 {
+			Out += ";4"
+		}
+		if (Flags & INVERSE) != 0 {
+			Out += ";7"
+		}
+		return Out + ";" + sgr_color(F, false) + ";" + sgr_color(B, true) + "m"
+	}
+
+	// the cells that changed since the last frame written (all of them, when it's whole)
+	void write_frame {
+		long N = (long)W * (long)H
+		if WasCh.length != N {
+			WasCh.clear
+			WasFg.clear
+			WasBg.clear
+			WasFl.clear
+			for i in N {
+				WasCh.add ""
+				WasFg.add -2
+				WasBg.add -2
+				WasFl.add -1
+			}
+			Whole = true
+		}
+		str Out = "\e[?25l"
+		if Whole {
+			Out += "\e[0m\e[2J"
+		}
+		int CurF = -3
+		int CurB = -3
+		int CurFl = -3
+		long Expect = -1           // where the terminal's cursor is, after the last cell written
+		for i in N {
+			bool Same = !Whole && Ch[i] == WasCh[i] && Fg[i] == WasFg[i] && Bg[i] == WasBg[i] && Fl[i] == WasFl[i]
+			if Same {
+				continue
+			}
+			if i != Expect {
+				Out += "\e[" + (i / (long)W + 1).text + ";" + (i % (long)W + 1).text + "H"
+			}
+			if Fg[i] != CurF || Bg[i] != CurB || Fl[i] != CurFl {
+				Out += sgr Fg[i], Bg[i], Fl[i]
+				CurF = Fg[i]
+				CurB = Bg[i]
+				CurFl = Fl[i]
+			}
+			Out += Ch[i]
+			Expect = i + 1
+			WasCh[i] = Ch[i].copy
+			WasFg[i] = Fg[i]
+			WasBg[i] = Bg[i]
+			WasFl[i] = Fl[i]
+		}
+		Whole = false
+		Out += "\e[0m"
+		// the cursor: the focused pane's, where its program has it
+		int I = index_of Focused
+		if I >= 0 && !Panes[I].Hidden && Panes[I].S.CursorShown && !Help {
+			int Cx = Panes[I].X + (Panes[I].S.X < Panes[I].Cols ? Panes[I].S.X : Panes[I].Cols - 1)
+			int Cy = Panes[I].Y + Panes[I].S.Y
+			Out += "\e[" + (Cy + 1).text + ";" + (Cx + 1).text + "H\e[?25h"
+		}
+		term.write Out
+	}
+}
+
+int main int Argc, str Argv[] {
+	if Argc > 1 && (Argv[1] == "--help" || Argv[1] == "-h") {
+		println "cabmux: tiling in a terminal. Ctrl+B ? shows its keys once it's running."
+		return 0
+	}
+	if !term.raw {
+		stderr println "cabmux: it needs a terminal to run in"
+		return 1
+	}
+	cabmux M
+	M.begin
+	events.run
+	term.restore
+	return 0
+}

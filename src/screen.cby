@@ -1,0 +1,875 @@
+// screen.cby -- the terminal: what a program running in it has printed,
+// as rows of cells, read from what it prints (its text, and the escape
+// codes that move the cursor, color the text, clear the screen, and the
+// rest that xterm-256color says a terminal has).
+//
+// Rows that scroll off the top are kept (the scrollback): `Lines` holds
+// them and then the screen, its last `Rows` rows. A row is numbered for
+// good from the first ever printed (`Dropped` counts those let go of at
+// the start, past MOST_KEPT), so Cabemu's cards can say which rows are
+// theirs. A full-screen program (vim, htop: the alternate screen) gets a
+// screen of its own, and the rows return when it ends.
+//
+// What the shell says of itself (OSC 133: a prompt, a command starting,
+// ending and how; OSC 7: the folder it's in) comes out as `Events`, with
+// the row the cursor was on; and what the program asks of the terminal
+// (where's the cursor? what are you?) as `Answers`, to be written back.
+
+const int BOLD = 1
+const int DIM = 2
+const int ITALIC = 4
+const int UNDERLINE = 8
+const int INVERSE = 16
+
+const int MOST_KEPT = 20000     // rows of scrollback kept
+
+// the parser's states
+const int GROUND = 0
+const int ESCAPE = 1
+const int CSI = 2
+const int OSC = 3
+const int OSC_ESCAPE = 4
+const int SKIP_ONE = 5          // ESC ( B: a character set, one character more
+const int DCS = 6               // a device control string: passed over to its end
+const int DCS_ESCAPE = 7
+
+// A row: a cell for each column written so far (one shorter than the
+// screen's width is blank past its end). Each cell is a character (its
+// UTF-8 bytes), its colors (-1: the default; 0 to 255: the palette;
+// 0x1000000 and up: 0xRRGGBB, truecolor) and its look (BOLD...).
+struct row {
+	list str Chars
+	list int Fg
+	list int Bg
+	list int Flags
+	bool Wrapped                // went on to the next row: the line didn't end here
+}
+
+// a row with nothing in it
+row blank_row {
+	row R
+	return R
+}
+
+object screen {
+	int Cols
+	int Rows
+	list row Lines
+	long Dropped
+	// the cursor: X 0 to Cols (Cols: the next character goes on the next
+	// row), Y 0 to Rows - 1, on the screen
+	int X
+	int Y
+	int Fg
+	int Bg
+	int Flags
+	int Kept = 20000            // rows of scrollback kept (MOST_KEPT, unless it's set)
+	int Top                     // the scrolling region: rows Top to Bottom
+	int Bottom
+	bool CursorShown
+	bool AppCursor              // the arrow keys as ESC O A (a program asked: vim)
+	bool Bracketed              // pasted text marked as pasted
+	bool AutoWrap
+	bool Alt                    // the alternate screen: a full-screen program's
+	list row MainLines          // the main one's rows, while it's away
+	long MainDropped
+	int SavedX
+	int SavedY
+	int SavedFg
+	int SavedBg
+	int SavedFlags
+	str Title
+	// reading
+	int State
+	str Params
+	str Osc
+	str Pending                 // a UTF-8 character's bytes, not all come yet
+	int PendingNeed
+	list str Events             // "mark A 123", "mark D 0 140", "cwd /home/tom", "branch main", "cleared 140"
+	list str Answers
+
+	void start int Columns, int Height {
+		Cols = Columns
+		Rows = Height
+		Fg = -1
+		Bg = -1
+		Top = 0
+		Bottom = Rows - 1
+		CursorShown = true
+		AutoWrap = true
+		for i in Rows {
+			Lines.add blank_row
+		}
+	}
+
+	// ---- where things are
+
+	// the index in Lines of screen row Y
+	long index_of int Row const {
+		return (long)Lines.length - (long)Rows + (long)Row
+	}
+
+	// the row's number for good (its index, plus those let go of)
+	long number_of int Row const {
+		return Dropped + index_of(Row)
+	}
+
+	// the cursor's row, for good
+	long cursor_number const {
+		return number_of Y
+	}
+
+	// a row by its number for good: its index in Lines, or -1 (let go of, or not yet)
+	long index_of_number long Number const {
+		long I = Number - Dropped
+		if I < 0 || I >= (long)Lines.length {
+			return -1
+		}
+		return I
+	}
+
+	// ---- reading what's printed
+
+	void feed const str &Data {
+		long n = Data.length
+		long i = 0
+		while i < n {
+			char Ch = Data[i]
+			int B = (int)Ch & 255
+			if State == GROUND {
+				if B >= 32 && B < 127 && PendingNeed == 0 {
+					// (a run of plain characters, put one after another)
+					put_byte Ch
+				} else if B >= 128 {
+					utf8_byte Ch
+				} else {
+					control B
+				}
+			} else if State == ESCAPE {
+				escape Ch
+			} else if State == CSI {
+				if B >= 64 && B <= 126 {
+					State = GROUND
+					csi Ch
+					Params = ""
+				} else if B == 27 {
+					Params = ""
+					State = ESCAPE
+				} else if B >= 32 {
+					Params += Ch
+				} else {
+					control B
+				}
+			} else if State == OSC {
+				if B == 7 {
+					State = GROUND
+					osc
+					Osc = ""
+				} else if B == 27 {
+					State = OSC_ESCAPE
+				} else {
+					Osc += Ch
+				}
+			} else if State == OSC_ESCAPE {
+				// ESC \ ends it (and anything else after ESC does too)
+				State = GROUND
+				osc
+				Osc = ""
+				if Ch != '\\' {
+					State = ESCAPE
+					escape Ch
+				}
+			} else if State == SKIP_ONE {
+				State = GROUND
+			} else if State == DCS {
+				if B == 27 {
+					State = DCS_ESCAPE
+				} else if B == 7 {
+					State = GROUND
+				}
+			} else if State == DCS_ESCAPE {
+				State = Ch == '\\' ? GROUND : DCS
+			}
+			i++
+		}
+	}
+
+	// a byte of a UTF-8 character (its first says how many more come)
+	void utf8_byte char Ch {
+		int B = (int)Ch & 255
+		if B >= 192 {
+			Pending = ""
+			Pending += Ch
+			PendingNeed = B >= 240 ? 3 : (B >= 224 ? 2 : 1)
+			return
+		}
+		if PendingNeed == 0 {
+			return   // (a stray: passed over)
+		}
+		Pending += Ch
+		PendingNeed--
+		if PendingNeed == 0 {
+			str Whole = Pending.copy
+			Pending = ""
+			put Whole
+		}
+	}
+
+	void put_byte char Ch {
+		str One
+		One += Ch
+		put One
+	}
+
+	// a character at the cursor, which moves on
+	void put const str &Ch {
+		if X >= Cols {
+			if AutoWrap {
+				long At = index_of Y
+				Lines[At].Wrapped = true
+				X = 0
+				line_feed
+			} else {
+				X = Cols - 1
+			}
+		}
+		long At = index_of Y
+		widen At, X + 1
+		Lines[At].Chars[X] = Ch.copy
+		Lines[At].Fg[X] = Fg
+		Lines[At].Bg[X] = Bg
+		Lines[At].Flags[X] = Flags
+		X++
+	}
+
+	// a row's cells made as many as Count (blank ones added)
+	void widen long At, int Count {
+		while (int)Lines[At].Chars.length < Count {
+			Lines[At].Chars.add " "
+			Lines[At].Fg.add -1
+			Lines[At].Bg.add Bg
+			Lines[At].Flags.add 0
+		}
+	}
+
+	void control int B {
+		if B == 13 {
+			X = 0
+		} else if B == 10 || B == 11 || B == 12 {
+			line_feed
+		} else if B == 8 {
+			if X > 0 {
+				X = X >= Cols ? Cols - 1 : X - 1
+			}
+		} else if B == 9 {
+			int Next = (X / 8 + 1) * 8
+			X = Next < Cols ? Next : Cols - 1
+		} else if B == 27 {
+			State = ESCAPE
+			Params = ""
+		}
+		// (7, the bell, and the rest: nothing to show)
+	}
+
+	void line_feed {
+		if Y == Bottom {
+			scroll_up 1
+		} else if Y < Rows - 1 {
+			Y++
+		}
+	}
+
+	void reverse_index {
+		if Y == Top {
+			scroll_down 1
+		} else if Y > 0 {
+			Y--
+		}
+	}
+
+	// the region's rows up by N: off the top (the whole screen's, into the
+	// scrollback), blank ones in at the bottom
+	void scroll_up int N {
+		for k in N {
+			if Top == 0 && Bottom == Rows - 1 && !Alt {
+				Lines.add blank_row
+				let_go
+			} else if Top == 0 && !Alt {
+				// (a region from the top, as apt's while its progress bar
+				// holds the last row: what scrolls off is kept, as xterm
+				// keeps it; the rows below the region stay where they are)
+				long To = index_of(Bottom) + 1
+				Lines.insert To, blank_row
+				let_go
+			} else {
+				long At = index_of Top
+				Lines.remove_at At
+				long To = index_of(Bottom) + 1
+				Lines.insert To, blank_row
+			}
+		}
+	}
+
+	void scroll_down int N {
+		for k in N {
+			// (removed first: the rows above Top have moved down one)
+			long At = index_of Bottom
+			Lines.remove_at At
+			long To = index_of(Top) + 1
+			Lines.insert To, blank_row
+		}
+	}
+
+	// the scrollback kept to MOST_KEPT rows: the oldest let go of, a
+	// thousand at once. (The rest are moved out from the end and back,
+	// each moved, not copied: taking the first out a thousand times moved
+	// every row along each time, twenty million moves a thousand lines,
+	// and a long listing slowed to a crawl once the scrollback was full.)
+	void let_go {
+		if Lines.length <= (long)Kept + (long)Rows + 1000 {
+			return
+		}
+		long Keep = Lines.length - 1000
+		list row Back
+		for k in Keep {
+			Back.add Lines.take_last
+		}
+		Lines.clear
+		for k in Keep {
+			Lines.add Back.take_last
+		}
+		Dropped += 1000
+	}
+
+	void escape char Ch {
+		State = GROUND
+		if Ch == '[' {
+			State = CSI
+			Params = ""
+		} else if Ch == ']' {
+			State = OSC
+			Osc = ""
+		} else if Ch == 'P' {
+			State = DCS
+		} else if Ch == '(' || Ch == ')' || Ch == '*' || Ch == '+' || Ch == '#' || Ch == '%' {
+			State = SKIP_ONE
+		} else if Ch == '7' {
+			save_cursor
+		} else if Ch == '8' {
+			restore_cursor
+		} else if Ch == 'D' {
+			line_feed
+		} else if Ch == 'E' {
+			X = 0
+			line_feed
+		} else if Ch == 'M' {
+			reverse_index
+		} else if Ch == 'c' {
+			reset
+		}
+		// (= and >, the keypad's modes, and the rest: nothing to do)
+	}
+
+	void save_cursor {
+		SavedX = X
+		SavedY = Y
+		SavedFg = Fg
+		SavedBg = Bg
+		SavedFlags = Flags
+	}
+
+	void restore_cursor {
+		X = SavedX
+		Y = SavedY < Rows ? SavedY : Rows - 1
+		Fg = SavedFg
+		Bg = SavedBg
+		Flags = SavedFlags
+	}
+
+	void reset {
+		Fg = -1
+		Bg = -1
+		Flags = 0
+		Top = 0
+		Bottom = Rows - 1
+		CursorShown = true
+		AppCursor = false
+		AutoWrap = true
+		erase_display 2
+		X = 0
+		Y = 0
+	}
+
+	// ---- CSI: ESC [ params final
+
+	// the Nth number (Default if it's not there, or 0 where 0 means the default)
+	int param int N, int Default {
+		str P = Params.replace("?", "").replace(">", "").replace "=", ""
+		list str Parts = P.replace(":", ";").split ";"
+		if N >= (int)Parts.length || Parts[N].length == 0 || !Parts[N].is_int {
+			return Default
+		}
+		int V = Parts[N].to_int
+		return V == 0 && Default > 0 ? Default : V
+	}
+
+	void csi char Final {
+		bool Private = Params.starts_with "?"
+		int N = param 0, 1
+		if Final == 'm' {
+			sgr
+		} else if Final == 'H' || Final == 'f' {
+			move_to param(0, 1) - 1, param(1, 1) - 1
+		} else if Final == 'A' {
+			Y = Y - N < Top && Y >= Top ? Top : (Y - N < 0 ? 0 : Y - N)
+			X = X >= Cols ? Cols - 1 : X
+		} else if Final == 'B' || Final == 'e' {
+			Y = Y + N > Bottom && Y <= Bottom ? Bottom : (Y + N >= Rows ? Rows - 1 : Y + N)
+			X = X >= Cols ? Cols - 1 : X
+		} else if Final == 'C' || Final == 'a' {
+			X = X + N >= Cols ? Cols - 1 : X + N
+		} else if Final == 'D' {
+			X = X >= Cols ? Cols - 1 : X
+			X = X - N < 0 ? 0 : X - N
+		} else if Final == 'E' {
+			X = 0
+			Y = Y + N >= Rows ? Rows - 1 : Y + N
+		} else if Final == 'F' {
+			X = 0
+			Y = Y - N < 0 ? 0 : Y - N
+		} else if Final == 'G' || Final == '`' {
+			X = N - 1 >= Cols ? Cols - 1 : N - 1
+		} else if Final == 'd' {
+			Y = N - 1 >= Rows ? Rows - 1 : N - 1
+		} else if Final == 'J' {
+			erase_display param(0, 0)
+		} else if Final == 'K' {
+			erase_line param(0, 0)
+		} else if Final == 'L' {
+			if Y >= Top && Y <= Bottom {
+				for k in N {
+					long At = index_of Bottom
+					Lines.remove_at At
+					long To = index_of(Y) + 1
+					Lines.insert To, blank_row
+				}
+			}
+		} else if Final == 'M' {
+			if Y >= Top && Y <= Bottom {
+				for k in N {
+					long At = index_of Y
+					Lines.remove_at At
+					long To = index_of(Bottom) + 1
+					Lines.insert To, blank_row
+				}
+			}
+		} else if Final == '@' {
+			insert_chars N
+		} else if Final == 'P' {
+			delete_chars N
+		} else if Final == 'X' {
+			long At = index_of Y
+			widen At, X + N < Cols ? X + N : Cols
+			for k in N {
+				if X + (int)k < (int)Lines[At].Chars.length {
+					blank_cell At, X + (int)k
+				}
+			}
+		} else if Final == 'S' {
+			scroll_up N
+		} else if Final == 'T' {
+			scroll_down N
+		} else if Final == 'r' {
+			int T = param(0, 1) - 1
+			int B = param(1, Rows) - 1
+			if T < B && B < Rows {
+				Top = T
+				Bottom = B
+			}
+			move_to 0, 0
+		} else if Final == 's' && !Private {
+			save_cursor
+		} else if Final == 'u' {
+			restore_cursor
+		} else if Final == 'h' || Final == 'l' {
+			set_modes Private, Final == 'h'
+		} else if Final == 'n' {
+			if param(0, 0) == 6 {
+				Answers.add "\x1b[" + (Y + 1).text + ";" + ((X >= Cols ? Cols - 1 : X) + 1).text + "R"
+			} else if param(0, 0) == 5 {
+				Answers.add "\x1b[0n"
+			}
+		} else if Final == 'c' {
+			if Params.starts_with ">" {
+				Answers.add "\x1b[>1;10;0c"
+			} else {
+				Answers.add "\x1b[?62;22c"
+			}
+		}
+		// (t, the window's own, q, the cursor's shape, and the rest: passed over)
+	}
+
+	void move_to int Row, int Column {
+		Y = Row < 0 ? 0 : (Row >= Rows ? Rows - 1 : Row)
+		X = Column < 0 ? 0 : (Column >= Cols ? Cols - 1 : Column)
+	}
+
+	void blank_cell long At, int Column {
+		Lines[At].Chars[Column] = " "
+		Lines[At].Fg[Column] = -1
+		Lines[At].Bg[Column] = Bg
+		Lines[At].Flags[Column] = 0
+	}
+
+	// a row cleared from From to its end (To -1), or from its start to To
+	void clear_row long At, int From, int To {
+		int Last = To < 0 ? (int)Lines[At].Chars.length - 1 : To
+		if To < 0 && Bg == -1 {
+			// (to its end, with nothing to color: just made shorter)
+			while (int)Lines[At].Chars.length > From {
+				Lines[At].Chars.take_last
+				Lines[At].Fg.take_last
+				Lines[At].Bg.take_last
+				Lines[At].Flags.take_last
+			}
+			Lines[At].Wrapped = false
+			return
+		}
+		if To >= 0 {
+			widen At, To + 1 < Cols ? To + 1 : Cols
+		}
+		for c in From to Last {
+			if (int)c < (int)Lines[At].Chars.length {
+				blank_cell At, (int)c
+			}
+		}
+	}
+
+	void erase_line int How {
+		long At = index_of Y
+		int Here = X >= Cols ? Cols - 1 : X
+		if How == 0 {
+			clear_row At, Here, -1
+		} else if How == 1 {
+			clear_row At, 0, Here
+		} else {
+			clear_row At, 0, -1
+		}
+	}
+
+	void erase_display int How {
+		if How == 0 {
+			erase_line 0
+			for r in Y + 1 to Rows - 1 {
+				clear_row index_of((int)r), 0, -1
+			}
+		} else if How == 1 {
+			for r in 0 to Y - 1 {
+				clear_row index_of((int)r), 0, -1
+			}
+			erase_line 1
+		} else {
+			for r in Rows {
+				clear_row index_of((int)r), 0, -1
+			}
+			if !Alt {
+				// (the screen cleared, `clear`: Cabemu starts the command's card again)
+				str Said = "cleared " + number_of(0).text
+				Events.add Said
+			}
+		}
+	}
+
+	void insert_chars int N {
+		long At = index_of Y
+		if X >= (int)Lines[At].Chars.length {
+			return
+		}
+		for k in N {
+			Lines[At].Chars.insert X, " "
+			Lines[At].Fg.insert X, -1
+			Lines[At].Bg.insert X, Bg
+			Lines[At].Flags.insert X, 0
+		}
+		while (int)Lines[At].Chars.length > Cols {
+			Lines[At].Chars.take_last
+			Lines[At].Fg.take_last
+			Lines[At].Bg.take_last
+			Lines[At].Flags.take_last
+		}
+	}
+
+	void delete_chars int N {
+		long At = index_of Y
+		for k in N {
+			if X < (int)Lines[At].Chars.length {
+				Lines[At].Chars.remove_at X
+				Lines[At].Fg.remove_at X
+				Lines[At].Bg.remove_at X
+				Lines[At].Flags.remove_at X
+			}
+		}
+	}
+
+	void set_modes bool Private, bool On {
+		list str Parts = Params.replace("?", "").split ";"
+		for P in Parts {
+			if !Private {
+				continue   // (4, inserting, and 20: passed over)
+			}
+			if P == "1" {
+				AppCursor = On
+			} else if P == "7" {
+				AutoWrap = On
+			} else if P == "25" {
+				CursorShown = On
+			} else if P == "2004" {
+				Bracketed = On
+			} else if P == "1049" || P == "1047" || P == "47" {
+				if On {
+					to_alt P == "1049"
+				} else {
+					from_alt P == "1049"
+				}
+			}
+		}
+	}
+
+	// a full-screen program's screen of its own (the main one kept for after)
+	void to_alt bool SaveCursor {
+		if Alt {
+			return
+		}
+		if SaveCursor {
+			save_cursor
+		}
+		Alt = true
+		MainLines.clear
+		while Lines.length > 0 {
+			MainLines.insert 0, Lines.take_last
+		}
+		MainDropped = Dropped
+		for i in Rows {
+			Lines.add blank_row
+		}
+		Top = 0
+		Bottom = Rows - 1
+	}
+
+	void from_alt bool RestoreCursor {
+		if !Alt {
+			return
+		}
+		Alt = false
+		Lines.clear
+		while MainLines.length > 0 {
+			Lines.insert 0, MainLines.take_last
+		}
+		Dropped = MainDropped
+		while (int)Lines.length < Rows {
+			Lines.add blank_row
+		}
+		Top = 0
+		Bottom = Rows - 1
+		if RestoreCursor {
+			restore_cursor
+		}
+	}
+
+	// ---- SGR: colors and looks
+
+	void sgr {
+		str P = Params.replace ":", ";"
+		list str Parts = P.split ";"
+		if P.length == 0 {
+			Parts.clear
+			Parts.add "0"
+		}
+		int i = 0
+		while i < (int)Parts.length {
+			int V = Parts[i].is_int ? Parts[i].to_int : 0
+			if V == 0 {
+				Fg = -1
+				Bg = -1
+				Flags = 0
+			} else if V == 1 {
+				Flags = Flags | BOLD
+			} else if V == 2 {
+				Flags = Flags | DIM
+			} else if V == 3 {
+				Flags = Flags | ITALIC
+			} else if V == 4 {
+				Flags = Flags | UNDERLINE
+			} else if V == 7 {
+				Flags = Flags | INVERSE
+			} else if V == 22 {
+				Flags = Flags & ~(BOLD | DIM)
+			} else if V == 23 {
+				Flags = Flags & ~ITALIC
+			} else if V == 24 {
+				Flags = Flags & ~UNDERLINE
+			} else if V == 27 {
+				Flags = Flags & ~INVERSE
+			} else if V >= 30 && V <= 37 {
+				Fg = V - 30
+			} else if V == 39 {
+				Fg = -1
+			} else if V >= 40 && V <= 47 {
+				Bg = V - 40
+			} else if V == 49 {
+				Bg = -1
+			} else if V >= 90 && V <= 97 {
+				Fg = V - 90 + 8
+			} else if V >= 100 && V <= 107 {
+				Bg = V - 100 + 8
+			} else if V == 38 || V == 48 {
+				int Color = -1
+				int Used = 0
+				if i + 2 < (int)Parts.length && Parts[i + 1] == "5" {
+					Color = Parts[i + 2].is_int ? Parts[i + 2].to_int & 255 : -1
+					Used = 2
+				} else if i + 4 < (int)Parts.length && Parts[i + 1] == "2" {
+					int R = Parts[i + 2].is_int ? Parts[i + 2].to_int & 255 : 0
+					int G = Parts[i + 3].is_int ? Parts[i + 3].to_int & 255 : 0
+					int Bl = Parts[i + 4].is_int ? Parts[i + 4].to_int & 255 : 0
+					Color = 16777216 + R * 65536 + G * 256 + Bl
+					Used = 4
+				}
+				if V == 38 {
+					Fg = Color
+				} else {
+					Bg = Color
+				}
+				i += Used
+			}
+			i++
+		}
+	}
+
+	// ---- OSC: what the shell says of itself, and the title
+
+	void osc {
+		int Semi = (int)Osc.find(';')
+		str Kind = Semi < 0 ? Osc.copy : Osc[0 to Semi - 1]
+		str Rest = Semi < 0 ? "" : Osc[Semi + 1 to]
+		if Kind == "0" || Kind == "2" {
+			Title = Rest.copy
+		} else if Kind == "133" {
+			// A: a prompt; B: what's typed; C: the command's running; D;N: it's ended, with N
+			str Mark = Rest.length > 0 ? Rest[0 to 0] : "?"
+			str Exit = Rest.length > 2 ? Rest[2 to] : "0"
+			str Where = cursor_number.text + " " + X.text
+			if Mark == "D" {
+				Events.add "mark D " + Exit + " " + Where
+			} else {
+				Events.add "mark " + Mark + " " + Where
+			}
+		} else if Kind == "7" {
+			// file://host/path
+			str Path = Rest.copy
+			if Path.starts_with "file://" {
+				Path = Path[7 to]
+				int Slash = (int)Path.find('/')
+				Path = Slash >= 0 ? Path[Slash to] : "/"
+			}
+			str Folder = percent_decoded Path
+			Events.add "cwd " + Folder
+		} else if Kind == "6973" {
+			// Cabemu's own: branch=main
+			if Rest.starts_with "branch=" {
+				Events.add "branch " + Rest[7 to]
+			}
+		}
+	}
+
+	str percent_decoded const str &Text {
+		if !Text.contains("%") {
+			return Text.copy
+		}
+		str Out
+		long i = 0
+		while i < Text.length {
+			if Text[i] == '%' && i + 2 < Text.length {
+				str Hex = Text[i + 1 to i + 2]
+				Out += (char)hex_value(Hex)
+				i += 3
+			} else {
+				Out += Text[i]
+				i++
+			}
+		}
+		return Out
+	}
+
+	int hex_value const str &Hex {
+		int V = 0
+		for k in Hex.length {
+			char Ch = Hex[k]
+			int D = 0
+			if Ch >= '0' && Ch <= '9' {
+				D = (int)Ch - 48
+			} else if Ch >= 'a' && Ch <= 'f' {
+				D = (int)Ch - 87
+			} else if Ch >= 'A' && Ch <= 'F' {
+				D = (int)Ch - 55
+			}
+			V = V * 16 + D
+		}
+		return V
+	}
+
+	// ---- made another size
+
+	void resize int Columns, int Height {
+		if Columns < 2 || Height < 2 {
+			return
+		}
+		long Cursor = index_of Y
+		Cols = Columns
+		int OldRows = Rows
+		Rows = Height
+		while (int)Lines.length < Rows {
+			Lines.add blank_row
+		}
+		// (the cursor stays on its row: the screen's the last Rows rows)
+		long NewY = Cursor - index_of(0)
+		if NewY < 0 {
+			// (a shorter screen with the cursor above it: the rows below it go)
+			while index_of(0) > Cursor {
+				Lines.take_last
+				if (int)Lines.length < Rows {
+					Lines.insert 0, blank_row
+				}
+			}
+			NewY = Cursor - index_of(0)
+		}
+		Y = (int)NewY
+		if Y >= Rows {
+			Y = Rows - 1
+		}
+		X = X > Cols ? Cols : X
+		Top = 0
+		Bottom = Rows - 1
+		if OldRows == 0 {
+			Y = 0
+		}
+	}
+
+	// ---- reading it back
+
+	// a row's text, as plain text (for copying, and tests)
+	str text_of long Index const {
+		str Out
+		if Index < 0 || Index >= (long)Lines.length {
+			return Out
+		}
+		for Ch in Lines[Index].Chars {
+			Out += Ch
+		}
+		long End = Out.length
+		while End > 0 && Out[End - 1] == ' ' {
+			End--
+		}
+		return End == 0 ? "" : Out[0 to End - 1]
+	}
+}

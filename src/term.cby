@@ -1,0 +1,107 @@
+// term.cby -- the terminal cabmux runs in: raw (each key as it's pressed,
+// nothing echoed), its size, what's typed, and what's written to it. By
+// the C library's own calls (termios, poll, ioctl), as Cabpatch makes its
+// own calls to wlroots.
+
+use addresses
+
+extern int tcgetattr int Fd, address char Termios
+extern int tcsetattr int Fd, int When, address char Termios
+extern void cfmakeraw address char Termios
+extern int ioctl int Fd, unsigned long Request, address char Out
+extern long read int Fd, address char Buffer, unsigned long Count
+extern long write int Fd, address char Buffer, unsigned long Count
+extern int poll address char Fds, unsigned long Count, int Timeout
+
+const unsigned long TIOCGWINSZ = 21523    // 0x5413, Linux's
+const int TERMIOS_SIZE = 256              // (more than struct termios is, anywhere)
+
+address char SavedTermios
+address char RawTermios
+address char Typed
+address char Asked
+bool IsRaw
+
+// raw: each key as it's pressed, nothing echoed, nothing done with Ctrl+C
+// (the program in the pane has it); the screen of its own (the alternate
+// screen, as a full-screen program's), the cursor where cabmux puts it
+bool term.raw {
+	if SavedTermios.is_none {
+		SavedTermios = addresses.allocate TERMIOS_SIZE
+		RawTermios = addresses.allocate TERMIOS_SIZE
+		Typed = addresses.allocate 4097
+		Asked = addresses.allocate 8
+	}
+	if tcgetattr(0, SavedTermios) != 0 {
+		return false
+	}
+	for i in TERMIOS_SIZE {
+		RawTermios[i] = SavedTermios[i]
+	}
+	cfmakeraw RawTermios
+	tcsetattr 0, 0, RawTermios
+	IsRaw = true
+	term.write "\e[?1049h\e[?25l\e[2J"
+	return true
+}
+
+// as it was: the screen it had, the cursor shown, the keys as they were
+void term.restore {
+	if !IsRaw {
+		return
+	}
+	term.write "\e[0m\e[?25h\e[?1049l"
+	tcsetattr 0, 0, SavedTermios
+	IsRaw = false
+}
+
+// its size: columns, rows (80 by 24 if it can't be asked)
+list int term.size {
+	list int Out = {80, 24}
+	address char W = addresses.allocate 8
+	if ioctl(1, TIOCGWINSZ, W) == 0 {
+		int Rows = ((int)W[0] & 255) | (((int)W[1] & 255) << 8)
+		int Cols = ((int)W[2] & 255) | (((int)W[3] & 255) << 8)
+		if Cols > 0 && Rows > 0 {
+			Out[0] = Cols
+			Out[1] = Rows
+		}
+	}
+	addresses.free W
+	return Out
+}
+
+// what's been typed since ("": nothing; it doesn't wait)
+str term.read {
+	str Out
+	if Typed.is_none {
+		return Out
+	}
+	// (poll's struct: the file, 0; what's waited for, POLLIN; what came)
+	for i in 8 {
+		Asked[i] = (char)0
+	}
+	Asked[4] = (char)1
+	if poll(Asked, 1, 0) <= 0 {
+		return Out
+	}
+	long N = read 0, Typed, 4096
+	for i in N > 0 ? N : 0 {
+		Out += Typed[i]
+	}
+	return Out
+}
+
+// written to the terminal, all of it, at once
+void term.write const str &Text {
+	long Done = 0
+	long N = Text.length
+	address char From = addresses.of_text Text
+	while Done < N {
+		long W = write 1, From + Done, (unsigned long)(N - Done)
+		if W <= 0 {
+			return
+		}
+		Done += W
+	}
+}

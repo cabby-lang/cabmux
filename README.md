@@ -1,0 +1,65 @@
+# cabmux
+
+Tiling in a terminal, written in [Cabby](https://github.com/cabby-lang/cabby):
+shells in panes, tiled the way [Cabpatch](https://github.com/cabby-lang/cabpatch)
+tiles windows, for an SSH session (or any terminal). By Thomas Paul Whalan.
+
+```
+cabmux            a shell in a pane; more as you ask for them
+```
+
+**Smart tiling**, as Cabpatch's: a new pane splits the one you're in along
+its longest side (side by side if it's wider than it looks tall, one above
+the other if it's taller), so panes spiral inwards; or where you say
+beforehand. **Tabs** and **stacked** panes, as Sway's. **Workspaces** 1 to
+9. A line along the bottom: the workspaces, the pane's title, and the
+time. In Cabpatch's colours (Catppuccin Mocha), drawn with truecolor.
+
+## Keys
+
+Everything is after **Ctrl+B** (as tmux has it), so the programs in the
+panes have every other key, and Alt stays Cabpatch's.
+
+| After Ctrl+B | |
+|---|---|
+| Enter (or c) | a new pane |
+| b, v | the next pane beside this one, or below it (again: as it's chosen) |
+| the arrows (or h j k l) | the pane that way (in tabs: the next tab) |
+| x | the pane closed |
+| w, s | tabs, or stacked: the pane and those beside it in one place (again: a split again) |
+| m | the pane the master: half the screen, on the left |
+| z | the pane the whole screen (again: back) |
+| + and - | the pane bigger, smaller |
+| 1 … 9 | a workspace (with Shift: the pane moved there) |
+| ? | the keys |
+| Q | cabmux ended, every pane with it |
+| Ctrl+B | Ctrl+B itself, to the program |
+
+A pane closes by itself when its shell ends (`exit`); the last one ends cabmux.
+
+## How it works
+
+Each pane is a terminal of its own: a shell in a pseudo-terminal
+(Cabby's `processes`, `in_terminal`), read without waiting
+(`read_output_now`, Cabby 1.99.1) into a screen of cells (Cabemu's
+`screen.cby`, which reads xterm's escape codes). The layout is Cabpatch's
+`tiling.cby` (smart tiling, tabs), in cells. Each moment cabmux puts the
+frame together cell by cell (the panes, the lines between them joined at
+their corners, tabs' bars, the line along the bottom) and writes to the
+terminal only the cells that changed. The terminal's made raw, and its
+size asked, by the C library's own calls (`term.cby`).
+
+## Building
+
+Cabby 1.99.1 or newer:
+
+```
+make && sudo make install
+make test      # cabmux run in a terminal of its own, keys typed in, what it draws read back
+```
+
+## Still to come
+
+Detaching and attaching again (a session that outlives the SSH
+connection, as tmux's); the mouse (a click into a pane, a drag on a
+line); scrolling back through a pane; copying.

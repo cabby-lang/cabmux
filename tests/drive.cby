@@ -1,0 +1,50 @@
+// drive.cby -- cabmux run in a terminal of its own (100 by 30), keys typed
+// into it, and what it draws read back, as a terminal would show it.
+//
+//	cabby tests/drive.cby ./cabmux "KEYS;KEYS;..." 
+//
+// Each step's keys are typed, then it waits; at the end the screen's rows
+// are printed. In the keys, ^B is Ctrl+B and \r is Enter.
+use processes
+use time
+use local ../src/screen
+
+long Total
+
+void settle process &P, screen &S, int Ms {
+	for i in Ms / 20 {
+		str Got = P.read_output_now
+		if Got.length > 0 {
+			Total += Got.length
+			S.feed Got
+		}
+		time.sleep time.milliseconds(20)
+	}
+}
+
+int main int Argc, str Argv[] {
+	process P
+	screen S
+	S.start 100, 30
+	P.in_terminal 100, 30
+	P.start "SHELL=/bin/sh PS1='$ ' " + Argv[1]
+	settle P, S, 1500
+	list str Steps = Argc > 2 ? Argv[2].split(";") : {}
+	for Step in Steps {
+		str K = Step.replace("^B", "\x02").replace("\\r", "\r")
+		P.write K
+		settle P, S, 700
+	}
+	for R in S.Rows {
+		long I = S.index_of R
+		str Line
+		for C in S.Lines[I].Chars {
+			Line += C.length > 0 ? C : " "
+		}
+		println "|" + Line
+	}
+	stderr println "read:", Total
+	P.write "\x02Q"
+	settle P, S, 500
+	return 0
+}

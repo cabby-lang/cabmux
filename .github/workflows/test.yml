@@ -1,0 +1,36 @@
+# cabmux built and tested, with Cabby built from its main branch (or its
+# branch of the same name), on Arch and Debian.
+name: test
+
+on:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ["archlinux:latest", "debian:trixie"]
+    name: ${{ matrix.system }}
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.system }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install what Cabby builds with
+        run: |
+          if command -v pacman >/dev/null; then
+            pacman -Syu --noconfirm --needed base-devel clang llvm git libffi pkgconf
+          else
+            apt-get update && apt-get install -y build-essential clang llvm pkg-config libffi-dev git
+          fi
+      - name: Build Cabby
+        run: |
+          git clone --depth 1 --branch "${GITHUB_HEAD_REF:-main}" https://github.com/cabby-lang/cabby /opt/cabby \
+            || git clone --depth 1 https://github.com/cabby-lang/cabby /opt/cabby
+          make -C /opt/cabby -j"$(nproc)" cabby lib/libcabbyrt.a lib/libcabbyprocesses.a lib/libcabbyprocesses.so lib/processes.link
+          echo /opt/cabby >> "$GITHUB_PATH"
+      - name: Check
+        run: make check
+      - name: Build and test
+        run: make test
