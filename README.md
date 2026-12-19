@@ -47,12 +47,24 @@ panes have every other key, and Alt stays Cabpatch's.
 | z | the pane the whole screen (again: back) |
 | + and - | the pane bigger, smaller |
 | 1 … 9 | a workspace (with Shift: the pane moved there) |
+| [ | scrolling back: the arrows, PgUp and PgDn, g and G (the top, the bottom); q stops |
+| ] | what was copied, pasted |
 | d | detached: the session carries on |
 | ? | the keys |
 | Q | cabmux ended, every pane with it |
 | Ctrl+B | Ctrl+B itself, to the program |
 
 A pane closes by itself when its shell ends (`exit`); the last one ends cabmux.
+
+## The mouse
+
+- **A click** gives a pane the keys, or shows a tab.
+- **A line between panes**, dragged, moves (the pane's right or bottom edge: the split it belongs to).
+- **The wheel** scrolls a pane back (a full-screen program's screen, as less's or man's: its arrows). A pane scrolled back says how far in its top corner; typing in it goes back to the bottom.
+- **Text dragged across** is chosen (lit), and copied as you let go: to the terminal's clipboard (OSC 52, which foot, Alacritty, kitty, WezTerm and Cabemu take, over SSH too), and kept for Ctrl+B ].
+- A program that asks for the mouse (vim, htop, mc) has it in its pane instead, as it asked.
+
+With the mouse cabmux's, the terminal's own choosing of text is Shift and the mouse, as with tmux.
 
 ## How it works
 
@@ -82,5 +94,5 @@ make test      # cabmux run in a terminal of its own, keys typed in, what it dra
 
 ## Still to come
 
-The mouse (a click into a pane, a drag on a
-line); scrolling back through a pane; copying.
+Copying with the keys, as well as the mouse; searching back through a
+pane.
