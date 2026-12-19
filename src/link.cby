@@ -1,0 +1,235 @@
+// link.cby -- a cabmux session's server and the cabmux attached to it,
+// talking through a socket of the computer's own (AF_UNIX), in a folder
+// that's yours alone ($XDG_RUNTIME_DIR/cabmux, or $CABMUX_DIR): no one
+// else on the computer can reach your shells.
+//
+// A message is a letter for what it is, its length (4 bytes), and its
+// bytes:
+//	K  keys typed (client to server)
+//	S  the terminal's size, "COLS ROWS" (client to server)
+//	Q  the session ended (client to server: cabmux kill)
+//	O  what to write to the terminal (server to client)
+//	X  the client's to go, and why: "detached", "cabmux ended"... (server to client)
+// By the C library's own calls, as Cabpatch's socket is.
+
+use addresses
+use shell
+use files
+use directories
+use local term
+
+struct sockaddr_un {
+	unsigned short Family
+	char Path[108]
+}
+
+extern int socket int Domain, int Type, int Protocol
+extern int bind int Fd, address sockaddr_un Address, unsigned int Length
+extern int listen int Fd, int Backlog
+extern int accept4 int Fd, address Address, address Length, int Flags
+extern int connect int Fd, address sockaddr_un Address, unsigned int Length
+extern int close int Fd
+extern int unlink str Path
+extern int chmod str Path, unsigned int Mode
+extern int fcntl int Fd, int Command, int Argument
+extern long readlink str Path, address char Buffer, unsigned long Size
+
+const int AF_UNIX = 1
+const int SOCK_STREAM = 1
+const int SOCK_NONBLOCK = 2048
+const int F_GETFL = 3
+const int F_SETFL = 4
+const int O_NONBLOCK = 2048
+
+address char LinkBuffer
+
+// the folder the sessions' sockets are in: made (yours alone) if it isn't there
+str link.folder {
+	str Dir
+	if shell.has "CABMUX_DIR" {
+		Dir = shell.get "CABMUX_DIR"
+	} else if shell.has("XDG_RUNTIME_DIR") && shell.get("XDG_RUNTIME_DIR").length > 0 {
+		Dir = shell.get("XDG_RUNTIME_DIR") + "/cabmux"
+	} else {
+		Dir = "/tmp/cabmux-" + shell.run("id -u")
+	}
+	if !directories.exists(Dir) {
+		directories.make Dir
+	}
+	chmod Dir, 448    // (0700: yours alone)
+	return Dir
+}
+
+str link.path const str &Name {
+	return link.folder + "/" + Name
+}
+
+address sockaddr_un link.address_for const str &Path {
+	address sockaddr_un A = addresses.allocate 1
+	A[0].Family = (unsigned short)AF_UNIX
+	for i in Path.length < 107 ? Path.length : 107 {
+		A[0].Path[i] = Path[i]
+	}
+	return A
+}
+
+void link.non_blocking int Fd {
+	fcntl Fd, F_SETFL, fcntl(Fd, F_GETFL, 0) | O_NONBLOCK
+}
+
+// a session's socket listened on (-1: it can't be)
+int link.listen const str &Name {
+	str Path = link.path Name
+	unlink Path
+	int Fd = socket AF_UNIX, SOCK_STREAM, 0
+	address sockaddr_un A = link.address_for Path
+	if Fd < 0 || bind(Fd, A, (unsigned int)sizeof(sockaddr_un)) != 0 || listen(Fd, 4) != 0 {
+		addresses.free A
+		return -1
+	}
+	addresses.free A
+	chmod Path, 384    // (0600)
+	link.non_blocking Fd
+	return Fd
+}
+
+// a client come, if one has (-1: none)
+int link.accept int Listen {
+	int Fd = accept4 Listen, addresses.none, addresses.none, SOCK_NONBLOCK
+	return Fd
+}
+
+// connected to a session (-1: there's none by that name, or it's not answering)
+int link.connect const str &Name {
+	str Path = link.path Name
+	if !files.exists(Path) {
+		return -1
+	}
+	int Fd = socket AF_UNIX, SOCK_STREAM, 0
+	address sockaddr_un A = link.address_for Path
+	int Done = connect Fd, A, (unsigned int)sizeof(sockaddr_un)
+	addresses.free A
+	if Done != 0 {
+		close Fd
+		return -1
+	}
+	return Fd
+}
+
+// whether there's a session by that name, answering
+bool link.answers const str &Name {
+	int Fd = link.connect Name
+	if Fd < 0 {
+		return false
+	}
+	close Fd
+	return true
+}
+
+// a message: its letter, its length, its bytes
+str link.message char Kind, const str &Body {
+	long N = Body.length
+	str Out
+	Out += Kind
+	Out += (char)((N >> 24) & 255)
+	Out += (char)((N >> 16) & 255)
+	Out += (char)((N >> 8) & 255)
+	Out += (char)(N & 255)
+	return Out + Body
+}
+
+// the next whole message taken from what's come (Kind 0: none whole yet)
+str link.take str &Inbox, char &Kind {
+	str None
+	Kind = (char)0
+	if Inbox.length < 5 {
+		return None
+	}
+	long N = (((long)Inbox[1] & 255) << 24) | (((long)Inbox[2] & 255) << 16) | (((long)Inbox[3] & 255) << 8) | ((long)Inbox[4] & 255)
+	if Inbox.length < 5 + N {
+		return None
+	}
+	Kind = Inbox[0]
+	str Body = N > 0 ? Inbox[5 to 5 + N - 1] : ""
+	Inbox = Inbox.length > 5 + N ? Inbox[5 + N to] : ""
+	return Body
+}
+
+// what's come on a socket since (Closed: it's gone, the other end's closed it)
+str link.read int Fd, bool &Closed {
+	str Out
+	Closed = false
+	if LinkBuffer.is_none {
+		LinkBuffer = addresses.allocate 65536
+	}
+	// (only when there's something: poll first)
+	if !link.ready(Fd, 0) {
+		return Out
+	}
+	long N = read Fd, LinkBuffer, 65536
+	if N <= 0 {
+		Closed = true
+		return Out
+	}
+	for i in N {
+		Out += LinkBuffer[i]
+	}
+	return Out
+}
+
+// whether a file has something to read, waiting up to Wait ms
+bool link.ready int Fd, int Wait {
+	address char P = addresses.allocate 8
+	P[0] = (char)(Fd & 255)
+	P[1] = (char)((Fd >> 8) & 255)
+	P[2] = (char)((Fd >> 16) & 255)
+	P[3] = (char)((Fd >> 24) & 255)
+	P[4] = (char)1
+	int R = poll P, 1, Wait
+	bool Ready = R > 0 && ((int)P[6] & 255) != 0
+	addresses.free P
+	return Ready
+}
+
+// as much of Out written as can be now; what's left kept (a slow
+// connection: the rest next time). False if it's gone.
+bool link.send int Fd, str &Out {
+	if Out.length == 0 {
+		return true
+	}
+	address char From = addresses.of_text Out
+	long W = write Fd, From, (unsigned long)Out.length
+	if W < 0 {
+		// (EAGAIN: not now; anything else shows as the socket closing, read)
+		return true
+	}
+	Out = W < Out.length ? Out[W to] : ""
+	return true
+}
+
+// this program, by its full path (to start a session's server)
+str link.me {
+	address char B = addresses.allocate 4097
+	long N = readlink "/proc/self/exe", B, 4096
+	str Out
+	for i in N > 0 ? N : 0 {
+		Out += B[i]
+	}
+	addresses.free B
+	return Out.length > 0 ? Out : "cabmux"
+}
+
+// the sessions there are, by name (those answering)
+list str link.sessions {
+	list str Out
+	str Dir = link.folder
+	for Name in directories.list Dir {
+		int Fd = link.connect Name
+		if Fd >= 0 {
+			close Fd
+			Out.add Name.copy
+		}
+	}
+	Out.sort
+	return Out
+}

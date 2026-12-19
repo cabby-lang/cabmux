@@ -9,8 +9,11 @@ export LC_ALL=C.UTF-8
 MUX=${1:-./cabmux}
 case $MUX in /*) ;; *) MUX=$PWD/$MUX ;; esac
 HERE=$(cd "$(dirname "$0")" && pwd)
+# (the sessions' sockets in a folder of the tests' own; any left at the end, ended)
+export CABMUX_DIR=$(mktemp -d)
+trap 'for S in $("$MUX" ls); do "$MUX" kill "$S" >/dev/null 2>&1 || true; done; rm -rf "$CABMUX_DIR"' EXIT
 fail() { echo "FAIL: $*"; echo "$out"; exit 1; }
-drive() { cabby "$HERE/drive.cby" "$MUX" "$1" 2>/dev/null; }
+drive() { cabby "$HERE/drive.cby" "$MUX${2:+ $2}" "$1" 2>/dev/null; }
 
 out=$(drive "echo hello\r")
 echo "$out" | grep -q "^|╭─*╮" || fail "one pane: its lines round it"
@@ -49,4 +52,33 @@ echo "ok   Ctrl+B 2: another workspace, a pane of its own"
 out=$(drive "^B?")
 echo "$out" | grep -q "After Ctrl+B:" || fail "Ctrl+B ?: the keys"
 echo "ok   Ctrl+B ?: the keys shown"
+
+# detached, and attached again: the shell as it was
+out=$(drive "echo kept\r;^Bd")
+echo "$out" | grep -q "^|\[detached from main\]" || fail "Ctrl+B d: detached, and said so"
+[ "$("$MUX" ls)" = main ] || fail "detached, the session carries on: $("$MUX" ls)"
+out=$(drive "" attach)
+echo "$out" | grep -q "^|│kept " || fail "attached again: the shell as it was"
+[ -z "$("$MUX" ls | grep -v '^no sessions$')" ] || fail "Ctrl+B Q: the session ended: $("$MUX" ls)"
+echo "ok   Ctrl+B d: detached, the session carried on, and attached again as it was"
+
+# the terminal gone (as an SSH connection dropping): the session carries on
+timeout -s KILL 4 cabby "$HERE/drive.cby" "$MUX" "echo dropped\r;;;;;;;;" >/dev/null 2>&1 || true
+sleep 0.5
+[ "$("$MUX" ls)" = main ] || fail "its terminal gone, the session carries on: $("$MUX" ls)"
+out=$(drive "" attach)
+echo "$out" | grep -q "^|│dropped " || fail "attached again after its terminal went: the shell as it was"
+echo "ok   its terminal gone (a connection dropped): the session carried on"
+
+# named sessions: two at once, listed, one ended by name
+out=$(drive "echo first\r;^Bd" "new work")
+out=$(drive "^Bd" "new")
+[ "$("$MUX" ls | tr '\n' ' ')" = "1 work " ] || fail "cabmux new work, and new (numbered): $("$MUX" ls | tr '\n' ' ')"
+"$MUX" kill 1
+sleep 0.3
+[ "$("$MUX" ls)" = work ] || fail "cabmux kill 1: $("$MUX" ls)"
+out=$(drive "" "attach work")
+echo "$out" | grep -q "^|│first " || fail "cabmux attach work"
+echo "$out" | grep -q "work  *1 " || fail "the session's name along the bottom"
+echo "ok   named sessions: new, ls, kill, attach, and the name along the bottom"
 echo "all passed"

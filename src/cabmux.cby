@@ -3,7 +3,17 @@
 // new pane splits the one you're in along its longest side; tabs and
 // stacked too), with workspaces, and a line along the bottom.
 //
-//	cabmux            a shell, in a pane of its own; more as they're asked for
+//	cabmux               the session "main": attached to, or started
+//	cabmux new [NAME]    a new session (named, or numbered)
+//	cabmux attach [NAME] attached to one (a for short; the only one, or main)
+//	cabmux ls            the sessions there are
+//	cabmux kill NAME     a session ended, its shells with it
+//
+// A session's shells are a server's (cabmux --server, started in the
+// background): it outlives the terminal it was started in. Ctrl+B d
+// detaches, and a connection that drops (SSH) does too; the shells carry
+// on, and `cabmux` attaches again. The cabmux in the terminal only passes
+// the keys on, and writes what the server draws.
 //
 // The keys are after Ctrl+B (as tmux's), so the programs in the panes have
 // every other key (and Alt stays Cabpatch's):
@@ -17,6 +27,7 @@
 //	Ctrl+B z          the pane the whole screen (again: back)
 //	Ctrl+B + -        the pane bigger, smaller (its share of its split)
 //	Ctrl+B 1 … 9      workspace 1 to 9 (Shift: the pane moved there)
+//	Ctrl+B d          detached (the session carries on)
 //	Ctrl+B ?          these keys
 //	Ctrl+B Q          cabmux ended, every pane with it
 //	Ctrl+B Ctrl+B     Ctrl+B, to the program
@@ -32,6 +43,7 @@ use shell
 use local term
 use local screen
 use local tiling
+use local link
 
 const int SPACES = 9
 const int PREFIX = 2               // Ctrl+B
@@ -108,6 +120,11 @@ object cabmux {
 	bool Help                    // the keys shown
 	int Zoomed                   // a pane the whole screen (its id; 0: none)
 	bool Done
+	str Name                     // the session's
+	int Listen = -1              // its socket
+	int Client = -1              // the cabmux attached (-1: none)
+	str Inbox                    // what it's sent, not taken yet
+	str Outbox                   // what's for it, not sent yet
 	int W                        // the terminal's size
 	int H
 	// the frame, cell by cell (H rows of W): as it's put together, and as last written
@@ -125,10 +142,14 @@ object cabmux {
 	str Clock
 	timer Tick
 
-	void begin {
-		list int Size = term.size
-		W = Size[0]
-		H = Size[1]
+	bool begin const str &Session, int Columns, int Rows {
+		Name = Session.copy
+		W = Columns > 0 ? Columns : 80
+		H = Rows > 0 ? Rows : 24
+		Listen = link.listen Name
+		if Listen < 0 {
+			return false
+		}
 		tiling.set_tab_high 1
 		tiling.set_cell_aspect 2
 		new_pane
@@ -136,6 +157,69 @@ object cabmux {
 		Tick.every time.milliseconds(15)
 		Whole = true
 		Dirty = true
+		return true
+	}
+
+	// ---- the client: attached, detached, its keys and size
+
+	void detach const str &Why {
+		if Client < 0 {
+			return
+		}
+		str Bye = link.message 'X', Why
+		link.send Client, Bye
+		close Client
+		Client = -1
+		Inbox = ""
+		Outbox = ""
+	}
+
+	void serve {
+		// a cabmux come to attach: the one before told it's attached elsewhere
+		int New = link.accept Listen
+		if New >= 0 {
+			detach "attached elsewhere"
+			Client = New
+			Whole = true
+			Dirty = true
+		}
+		if Client < 0 {
+			return
+		}
+		bool Closed
+		str Got = link.read Client, Closed
+		if Closed {
+			// (its terminal gone: SSH dropped, or it was killed; the session carries on)
+			close Client
+			Client = -1
+			Inbox = ""
+			Outbox = ""
+			return
+		}
+		Inbox += Got
+		char Kind
+		str Body = link.take Inbox, Kind
+		while (int)Kind != 0 {
+			if Kind == 'K' {
+				typed Body
+			} else if Kind == 'S' {
+				list str Wh = Body.split " "
+				if Wh.length == 2 && Wh[0].is_int && Wh[1].is_int {
+					int Nw = Wh[0].to_int
+					int Nh = Wh[1].to_int
+					if Nw != W || Nh != H {
+						W = Nw
+						H = Nh
+						layout
+					}
+					Whole = true
+					Dirty = true
+				}
+			} else if Kind == 'Q' {
+				Done = true
+			}
+			Body = link.take Inbox, Kind
+		}
 	}
 
 	// ---- the panes
@@ -422,6 +506,8 @@ object cabmux {
 			layout
 		} else if Ch >= '1' && Ch <= '9' {
 			show_space (int)Ch - (int)'0'
+		} else if Ch == 'd' {
+			detach "detached"
 		} else if Ch == '?' {
 			Help = !Help
 		} else if Ch == 'Q' {
@@ -441,10 +527,7 @@ object cabmux {
 	// ---- every moment: what's typed, what's printed, the size; drawn if it's changed
 
 	void tick {
-		str Keys = term.read
-		if Keys.length > 0 {
-			typed Keys
-		}
+		serve
 		for i in Panes.length {
 			if Panes[i].take {
 				Dirty = true
@@ -460,25 +543,25 @@ object cabmux {
 		if Ended != 0 {
 			close_pane Ended
 		}
-		list int Size = term.size
-		if Size[0] != W || Size[1] != H {
-			W = Size[0]
-			H = Size[1]
-			Whole = true
-			layout
-		}
 		str Now = dates.now.format "hh:mm"
 		if Now != Clock {
 			Clock = Now
 			Dirty = true
 		}
 		if Done {
+			detach "cabmux ended"
+			close Listen
+			unlink link.path(Name)
 			events.stop
 			return
 		}
-		if Dirty {
+		// (drawn only with someone to see it; whole when they come)
+		if Dirty && Client >= 0 {
 			draw
 			Dirty = false
+		}
+		if Client >= 0 {
+			link.send Client, Outbox
 		}
 	}
 
@@ -682,7 +765,8 @@ object cabmux {
 		for X in W {
 			put X, Y, " ", C_TEXT, C_BAR, 0
 		}
-		int X = 1
+		str Session = Name.copy
+		int X = text(1, Y, Session, C_SUBTEXT, C_BAR, 16) + 1
 		for N in 1 to SPACES {
 			bool Has = false
 			for P in Panes {
@@ -710,7 +794,7 @@ object cabmux {
 	}
 
 	void draw_help {
-		list str Keys = {"Enter  a new pane", "b v    the next beside, or below", "arrows the pane that way (h j k l)", "x      the pane closed", "w s    tabs, or stacked", "m      the master: half the screen", "z      the whole screen, and back", "+ -    bigger, smaller", "1 … 9  a workspace (Shift: moved there)", "Q      cabmux ended", "Ctrl+B Ctrl+B to the program"}
+		list str Keys = {"Enter  a new pane", "b v    the next beside, or below", "arrows the pane that way (h j k l)", "x      the pane closed", "w s    tabs, or stacked", "m      the master: half the screen", "z      the whole screen, and back", "+ -    bigger, smaller", "1 … 9  a workspace (Shift: moved there)", "d      detached (it carries on)", "Q      cabmux ended", "Ctrl+B Ctrl+B to the program"}
 		int Bw = 44
 		int Bh = (int)Keys.length + 4
 		int Bx = (W - Bw) / 2
@@ -818,22 +902,162 @@ object cabmux {
 			int Cy = Panes[I].Y + Panes[I].S.Y
 			Out += "\e[" + (Cy + 1).text + ";" + (Cx + 1).text + "H\e[?25h"
 		}
-		term.write Out
+		Outbox += link.message 'O', Out
 	}
 }
 
-int main int Argc, str Argv[] {
-	if Argc > 1 && (Argv[1] == "--help" || Argv[1] == "-h") {
-		println "cabmux: tiling in a terminal. Ctrl+B ? shows its keys once it's running."
-		return 0
-	}
+// ---- the cabmux in the terminal: attached to a session's server
+
+// keys passed on, the size said, and what comes written; until it's told
+// to go (detached, or the session ended), or the server's gone
+str attach int Fd, const str &Name {
 	if !term.raw {
-		stderr println "cabmux: it needs a terminal to run in"
+		return "cabmux: it needs a terminal to run in"
+	}
+	list int Size = term.size
+	str Out = link.message 'S', Size[0].text + " " + Size[1].text
+	str Inbox
+	str Why = "cabmux ended"
+	while true {
+		link.send Fd, Out
+		if link.ready Fd, 30 {
+			bool Closed
+			Inbox += link.read Fd, Closed
+			char Kind
+			str Body = link.take Inbox, Kind
+			bool Go = false
+			while (int)Kind != 0 {
+				if Kind == 'O' {
+					term.write Body
+				} else if Kind == 'X' {
+					Why = Body.copy
+					Go = true
+				}
+				Body = link.take Inbox, Kind
+			}
+			if Go || Closed {
+				break
+			}
+		}
+		str Keys = term.read
+		if Keys.length > 0 {
+			Out += link.message 'K', Keys
+		}
+		list int Now = term.size
+		if Now[0] != Size[0] || Now[1] != Size[1] {
+			Size = Now
+			Out += link.message 'S', Size[0].text + " " + Size[1].text
+		}
+	}
+	close Fd
+	term.restore
+	return Why == "cabmux ended" ? "[cabmux ended]" : "[" + Why + " from " + Name + "]"
+}
+
+// a session's server started in the background, on its own (setsid: no
+// terminal's, so its going doesn't end it), and attached to
+int start_and_attach const str &Name {
+	list int Size = term.size
+	str Me = link.me
+	process Server
+	str Q = "'" + Me.replace("'", "'\\''") + "'"
+	Server.detach
+	Server.start "exec setsid " + Q + " --server '" + Name + "' " + Size[0].text + " " + Size[1].text + " </dev/null >/dev/null 2>&1"
+	int Fd = -1
+	for i in 100 {
+		Fd = link.connect Name
+		if Fd >= 0 {
+			break
+		}
+		time.sleep time.milliseconds(20)
+	}
+	if Fd < 0 {
+		stderr println "cabmux: the session '" + Name + "' didn't start"
 		return 1
 	}
-	cabmux M
-	M.begin
-	events.run
-	term.restore
+	println attach(Fd, Name)
 	return 0
+}
+
+int attach_to const str &Name {
+	int Fd = link.connect Name
+	if Fd < 0 {
+		stderr println "cabmux: no session '" + Name + "' (cabmux ls says which there are)"
+		return 1
+	}
+	println attach(Fd, Name)
+	return 0
+}
+
+int main int Argc, str Argv[] {
+	str What = Argc > 1 ? Argv[1].copy : ""
+	if What == "--help" || What == "-h" {
+		println "cabmux [new [NAME] | attach [NAME] | ls | kill NAME]: tiling in a terminal. Ctrl+B ? shows its keys."
+		return 0
+	}
+	// the server: the session's shells, in the background
+	if What == "--server" && Argc >= 5 {
+		cabmux M
+		if !M.begin(Argv[2], Argv[3].to_int, Argv[4].to_int) {
+			return 1
+		}
+		events.run
+		return 0
+	}
+	if What == "ls" {
+		list str All = link.sessions
+		if All.length == 0 {
+			println "no sessions"
+		}
+		for N in All {
+			println N
+		}
+		return 0
+	}
+	if What == "kill" && Argc >= 3 {
+		int Fd = link.connect Argv[2]
+		if Fd < 0 {
+			stderr println "cabmux: no session '" + Argv[2] + "'"
+			return 1
+		}
+		str Q = link.message 'Q', ""
+		link.send Fd, Q
+		time.sleep time.milliseconds(200)
+		close Fd
+		return 0
+	}
+	if What == "new" {
+		str Name = Argc >= 3 ? Argv[2].copy : ""
+		if Name.length == 0 {
+			// (numbered: the first number not taken)
+			list str All = link.sessions
+			int N = 1
+			while All.contains N.text {
+				N++
+			}
+			Name = N.text
+		}
+		if link.answers Name {
+			stderr println "cabmux: there's a session '" + Name + "' already (cabmux attach " + Name + ")"
+			return 1
+		}
+		return start_and_attach Name
+	}
+	if What == "attach" || What == "a" {
+		str Name = Argc >= 3 ? Argv[2].copy : ""
+		if Name.length == 0 {
+			list str All = link.sessions
+			Name = All.length == 1 ? All[0] : "main"
+		}
+		return attach_to Name
+	}
+	if What.length > 0 {
+		stderr println "cabmux: new [NAME], attach [NAME], ls or kill NAME"
+		return 2
+	}
+	// cabmux alone: main, attached to, or started
+	if link.answers "main" {
+		return attach_to "main"
+	}
+	return start_and_attach "main"
 }
