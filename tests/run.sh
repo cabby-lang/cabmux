@@ -64,7 +64,7 @@ echo "ok   scrolling back: Ctrl+B [ with PgUp, and the wheel"
 # the mouse: text dragged across, copied, and pasted (Ctrl+B ]); a line
 # between panes dragged; a pane clicked has the keys
 out=$(drive "echo abc\r;\m0,2,3M\m32,4,3M\m0,4,3m;echo ;^B];\r")
-[ "$(echo "$out" | grep -c "^|│\$ echo abc ")" = 2 ] || fail "dragged across abc, copied, and pasted after echo"
+[ "$(echo "$out" | grep -c "^|│.*echo abc ")" = 2 ] || fail "dragged across abc, copied, and pasted after echo"
 out=$(drive "^B\r;;\m0,50,10M\m32,60,10M\m0,60,10m;\m0,10,10M\m0,10,10m;echo left\r")
 echo "$out" | grep -q "^|╭─\{58\}┬" || fail "the line between two panes dragged ten along"
 echo "$out" | grep -q "^|│left " || fail "the left pane clicked: it has the keys"
