@@ -69,6 +69,8 @@ object screen {
 	bool CursorShown
 	bool AppCursor              // the arrow keys as ESC O A (a program asked: vim)
 	bool Bracketed              // pasted text marked as pasted
+	int MouseMode               // the mouse asked for: 1000 clicks, 1002 and drags, 1003 every move (0: not)
+	bool MouseSgr               // and told of as ESC [ < b ; x ; y M (1006)
 	bool AutoWrap
 	bool Alt                    // the alternate screen: a full-screen program's
 	list row MainLines          // the main one's rows, while it's away
@@ -394,6 +396,8 @@ object screen {
 		Bottom = Rows - 1
 		CursorShown = true
 		AppCursor = false
+		MouseMode = 0
+		MouseSgr = false
 		AutoWrap = true
 		erase_display 2
 		X = 0
@@ -625,6 +629,10 @@ object screen {
 				CursorShown = On
 			} else if P == "2004" {
 				Bracketed = On
+			} else if P == "1000" || P == "1002" || P == "1003" {
+				MouseMode = On ? P.to_int : 0
+			} else if P == "1006" {
+				MouseSgr = On
 			} else if P == "1049" || P == "1047" || P == "47" {
 				if On {
 					to_alt P == "1049"

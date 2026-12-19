@@ -659,3 +659,24 @@ int tiling.style_of int G {
 tile tiling.bar_of int G {
 	return Groups[G - 1].Bar
 }
+
+// a window's right edge (Across) or bottom edge dragged Delta from where a
+// drag began: the split whose line it is (the first above it where it's
+// on the left, or above) follows; at the workspace's edge, nothing does
+void tiling.drag_edge int Space, int Window, bool Across, int Delta, int Gap {
+	int N = tiling.leaf_of Space, Window
+	while N != 0 && Nodes[N - 1].Parent != 0 {
+		int P = Nodes[N - 1].Parent
+		tile Room = Rooms[P - 1]
+		int Way = tiling.way_in P, Room
+		if Nodes[P - 1].A == N && Way == (Across ? ACROSS : DOWN) {
+			int Size = Across ? Room.Width : Room.Height
+			if Size > Gap {
+				double Share = Held[P - 1] + (double)Delta / (double)(Size - Gap)
+				Nodes[P - 1].Share = Share < 0.1 ? 0.1 : Share > 0.9 ? 0.9 : Share
+			}
+			return
+		}
+		N = P
+	}
+}

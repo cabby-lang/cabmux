@@ -50,7 +50,7 @@ void term.restore {
 	if !IsRaw {
 		return
 	}
-	term.write "\e[0m\e[?25h\e[?1049l"
+	term.write "\e[0m\e[?1006l\e[?1002l\e[?1000l\e[?25h\e[?1049l"
 	tcsetattr 0, 0, SavedTermios
 	IsRaw = false
 }

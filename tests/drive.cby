@@ -22,6 +22,30 @@ void settle process &P, screen &S, int Ms {
 	}
 }
 
+// the mouse written short (steps are split at ;): \m0,2,3M is ESC [ < 0 ; 2 ; 3 M
+str mouse_codes const str &Step {
+	str Out
+	long i = 0
+	while i < Step.length {
+		if Step[i] == '\\' && i + 1 < Step.length && Step[i + 1] == 'm' {
+			Out += "\e[<"
+			i += 2
+			while i < Step.length && Step[i] != 'M' && Step[i] != 'm' {
+				Out += Step[i] == ',' ? ';' : Step[i]
+				i++
+			}
+			if i < Step.length {
+				Out += Step[i]
+			}
+			i++
+			continue
+		}
+		Out += Step[i]
+		i++
+	}
+	return Out
+}
+
 int main int Argc, str Argv[] {
 	process P
 	screen S
@@ -31,7 +55,7 @@ int main int Argc, str Argv[] {
 	settle P, S, 1500
 	list str Steps = Argc > 2 ? Argv[2].split(";") : {}
 	for Step in Steps {
-		str K = Step.replace("^B", "\x02").replace("\\r", "\r")
+		str K = mouse_codes(Step).replace("^B", "\x02").replace("\\r", "\r").replace("\\e", "\e")
 		P.write K
 		settle P, S, 700
 	}

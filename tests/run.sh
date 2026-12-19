@@ -53,6 +53,23 @@ out=$(drive "^B?")
 echo "$out" | grep -q "After Ctrl+B:" || fail "Ctrl+B ?: the keys"
 echo "ok   Ctrl+B ?: the keys shown"
 
+# scrolling back: Ctrl+B [ and PgUp; the wheel
+out=$(drive "seq 100\r;^B[;\e[5~")
+echo "$out" | grep -q "↑ [0-9]* of [0-9]*" || fail "Ctrl+B [ and PgUp: scrolled back, and how far said"
+echo "$out" | grep -q "^|│50 " || fail "Ctrl+B [ and PgUp: the rows a page up"
+out=$(drive "seq 100\r;\m64,10,10M")
+echo "$out" | grep -q "↑ 3 of " || fail "the wheel: three rows back"
+echo "ok   scrolling back: Ctrl+B [ with PgUp, and the wheel"
+
+# the mouse: text dragged across, copied, and pasted (Ctrl+B ]); a line
+# between panes dragged; a pane clicked has the keys
+out=$(drive "echo abc\r;\m0,2,3M\m32,4,3M\m0,4,3m;echo ;^B];\r")
+[ "$(echo "$out" | grep -c "^|│.*echo abc ")" = 2 ] || fail "dragged across abc, copied, and pasted after echo"
+out=$(drive "^B\r;;\m0,50,10M\m32,60,10M\m0,60,10m;\m0,10,10M\m0,10,10m;echo left\r")
+echo "$out" | grep -q "^|╭─\{58\}┬" || fail "the line between two panes dragged ten along"
+echo "$out" | grep -q "^|│left " || fail "the left pane clicked: it has the keys"
+echo "ok   the mouse: text copied and pasted, a line dragged, a pane clicked"
+
 # detached, and attached again: the shell as it was
 out=$(drive "echo kept\r;^Bd")
 echo "$out" | grep -q "^|\[detached from main\]" || fail "Ctrl+B d: detached, and said so"

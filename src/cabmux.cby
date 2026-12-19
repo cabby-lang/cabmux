@@ -27,10 +27,17 @@
 //	Ctrl+B z          the pane the whole screen (again: back)
 //	Ctrl+B + -        the pane bigger, smaller (its share of its split)
 //	Ctrl+B 1 … 9      workspace 1 to 9 (Shift: the pane moved there)
+//	Ctrl+B [          scrolling back (the arrows, PgUp PgDn, g G; q to stop)
+//	Ctrl+B ]          what was copied, pasted
 //	Ctrl+B d          detached (the session carries on)
 //	Ctrl+B ?          these keys
 //	Ctrl+B Q          cabmux ended, every pane with it
 //	Ctrl+B Ctrl+B     Ctrl+B, to the program
+//
+// The mouse: a click gives a pane the keys (or shows a tab), a line between
+// panes dragged moves it, the wheel scrolls back, and text dragged across
+// is copied (to the terminal's clipboard: OSC 52, over SSH too). A program
+// that asks for the mouse (vim, htop) has it in its pane instead.
 //
 // Each pane is a terminal of its own (Cabemu's screen.cby reads what its
 // program prints); what's drawn is put together cell by cell, and only
@@ -44,6 +51,7 @@ use local term
 use local screen
 use local tiling
 use local link
+use bytes
 
 const int SPACES = 9
 const int PREFIX = 2               // Ctrl+B
@@ -68,6 +76,7 @@ object pane {
 	int Cols
 	int Rows
 	bool Hidden                  // behind another, in tabs
+	int Back                     // rows scrolled back (0: at the bottom, as it's printing)
 
 	void open int Columns, int Height {
 		Cols = Columns
@@ -84,7 +93,13 @@ object pane {
 		if Got.length == 0 {
 			return false
 		}
+		long Was = S.Dropped + S.Lines.length
 		S.feed Got
+		// (scrolled back: kept where it is, as rows come below)
+		if Back > 0 {
+			Back += (int)(S.Dropped + S.Lines.length - Was)
+			Back = Back > most_back ? most_back : Back
+		}
 		// (what it asked of the terminal: where's the cursor? answered)
 		list str Answers = S.Answers.copy
 		S.Answers.clear
@@ -105,6 +120,17 @@ object pane {
 		P.resize Columns, Height
 	}
 
+	// how far back it can scroll (none on a full-screen program's screen)
+	int most_back const {
+		return S.Alt ? 0 : (int)S.index_of(0)
+	}
+
+	void scroll int By {
+		int To = Back + By
+		int Most = most_back
+		Back = To < 0 ? 0 : To > Most ? Most : To
+	}
+
 	str title const {
 		return S.Title.length > 0 ? S.Title : "shell"
 	}
@@ -118,6 +144,19 @@ object cabmux {
 	int Next                     // where the next pane goes, said beforehand (1 left, 2 right, 3 up, 4 down)
 	bool Prefix                  // Ctrl+B pressed: the next key is cabmux's
 	bool Help                    // the keys shown
+	bool Scrolling               // Ctrl+B [: the keys scroll the focused pane back
+	int LineDrag                 // a line between panes being dragged: the pane whose edge it is (0: none)
+	bool LineAcross              // (its right edge; else its bottom)
+	int DragX                    // where the drag began
+	int DragY
+	bool Selecting               // text being dragged across
+	bool HasSel                  // and some chosen, shown
+	int SelPane
+	long SelFromRow              // (rows by their number for good, so scrolling keeps them)
+	int SelFromCol
+	long SelToRow
+	int SelToCol
+	str Copied                   // what was copied last (Ctrl+B ] pastes it)
 	int Zoomed                   // a pane the whole screen (its id; 0: none)
 	bool Done
 	str Name                     // the session's
@@ -421,8 +460,30 @@ object cabmux {
 
 	void typed const str &Keys {
 		long i = 0
+		str Pending
 		while i < Keys.length {
 			char Ch = Keys[i]
+			// the mouse: ESC [ < button ; column ; row M (pressed, moved) or m (let go)
+			if Ch == '\e' && i + 2 < Keys.length && Keys[i + 1] == '[' && Keys[i + 2] == '<' {
+				long End = i + 3
+				while End < Keys.length && Keys[End] != 'M' && Keys[End] != 'm' {
+					End++
+				}
+				if End >= Keys.length {
+					break
+				}
+				if Pending.length > 0 {
+					send Pending
+					Pending = ""
+				}
+				str Body = Keys[i + 3 to End - 1]
+				list str Parts = Body.split ";"
+				if Parts.length == 3 && Parts[0].is_int && Parts[1].is_int && Parts[2].is_int {
+					mouse Parts[0].to_int, Parts[1].to_int - 1, Parts[2].to_int - 1, Keys[End] == 'M'
+				}
+				i = End + 1
+				continue
+			}
 			if Prefix {
 				Prefix = false
 				// (an escape sequence: an arrow)
@@ -440,20 +501,318 @@ object cabmux {
 				continue
 			}
 			if (int)Ch == PREFIX {
+				if Pending.length > 0 {
+					send Pending
+					Pending = ""
+				}
 				Prefix = true
 				Help = false
 				Dirty = true
 				i++
 				continue
 			}
-			// the rest, to the focused pane's program, up to the next Ctrl+B
-			long From = i
-			while i < Keys.length && (int)Keys[i] != PREFIX {
-				i++
+			if Scrolling {
+				i = scroll_key Keys, i
+				continue
 			}
-			str Part = Keys[From to i - 1]
-			send Part
+			Pending += Ch
+			i++
 		}
+		if Pending.length > 0 {
+			send Pending
+		}
+	}
+
+	// Ctrl+B [: a key scrolling the focused pane back (gives where the next key starts)
+	long scroll_key const str &Keys, long i {
+		int I = index_of Focused
+		if I < 0 {
+			Scrolling = false
+			return i + 1
+		}
+		int Page = Panes[I].Rows > 2 ? Panes[I].Rows - 2 : 1
+		char Ch = Keys[i]
+		Dirty = true
+		if Ch == '\e' && i + 2 < Keys.length && Keys[i + 1] == '[' {
+			long End = i + 2
+			while End < Keys.length - 1 && !((Keys[End] >= 'A' && Keys[End] <= 'Z') || Keys[End] == '~') {
+				End++
+			}
+			str Seq = Keys[i + 2 to End]
+			if Seq == "A" {
+				Panes[I].scroll 1
+			} else if Seq == "B" {
+				Panes[I].scroll -1
+			} else if Seq == "5~" {
+				Panes[I].scroll Page
+			} else if Seq == "6~" {
+				Panes[I].scroll -Page
+			}
+			return End + 1
+		}
+		if Ch == 'k' {
+			Panes[I].scroll 1
+		} else if Ch == 'j' {
+			Panes[I].scroll -1
+		} else if Ch == 'u' || (int)Ch == 21 {
+			Panes[I].scroll Page / 2
+		} else if Ch == 'd' || (int)Ch == 4 {
+			Panes[I].scroll -(Page / 2)
+		} else if Ch == 'g' {
+			Panes[I].scroll Panes[I].most_back
+		} else if Ch == 'G' {
+			Panes[I].Back = 0
+		} else if Ch == 'q' || Ch == '\e' || Ch == '\r' {
+			Panes[I].Back = 0
+			Scrolling = false
+		}
+		return i + 1
+	}
+
+	// ---- the mouse
+
+	// the pane at a cell (its index; -1: none)
+	int pane_at int X, int Y const {
+		for i in Panes.length {
+			if Panes[i].Space == Space && !Panes[i].Hidden && X >= Panes[i].X && X < Panes[i].X + Panes[i].Cols && Y >= Panes[i].Y && Y < Panes[i].Y + Panes[i].Rows {
+				return (int)i
+			}
+		}
+		return -1
+	}
+
+	// a line between panes at a cell: the pane whose right (or bottom) edge it is (0: none)
+	int line_at int X, int Y {
+		if Zoomed != 0 {
+			return 0
+		}
+		for P in Panes {
+			if P.Space != Space || P.Hidden {
+				continue
+			}
+			if X == P.X + P.Cols && Y >= P.Y - 1 && Y <= P.Y + P.Rows {
+				LineAcross = true
+				return P.Id
+			}
+			if Y == P.Y + P.Rows && X >= P.X - 1 && X <= P.X + P.Cols {
+				LineAcross = false
+				return P.Id
+			}
+		}
+		return 0
+	}
+
+	// a tab clicked: shown, with the keys (true if it was one)
+	bool tab_at int X, int Y {
+		for G in tiling.groups Space {
+			tile Bar = tiling.bar_of G
+			if X < Bar.X || X >= Bar.X + Bar.Width || Y < Bar.Y || Y >= Bar.Y + Bar.Height {
+				continue
+			}
+			list int Ids = tiling.members G
+			int N = (int)Ids.length
+			bool Stacked = tiling.style_of(G) == STACKED
+			int Each = Bar.Width / (N > 0 ? N : 1)
+			int At = Stacked ? Y - Bar.Y : (X - Bar.X) / (Each > 0 ? Each : 1)
+			At = At >= N ? N - 1 : At < 0 ? 0 : At
+			focus Ids[At]
+			return true
+		}
+		return false
+	}
+
+	// a cell of a pane as a row by its number for good, and a column
+	long row_number int I, int Y {
+		int Ly = Y - Panes[I].Y
+		Ly = Ly < 0 ? 0 : Ly >= Panes[I].Rows ? Panes[I].Rows - 1 : Ly
+		return Panes[I].S.Dropped + Panes[I].S.index_of(Ly) - (long)Panes[I].Back
+	}
+
+	int column int I, int X {
+		int Lx = X - Panes[I].X
+		return Lx < 0 ? 0 : Lx >= Panes[I].Cols ? Panes[I].Cols - 1 : Lx
+	}
+
+	// the mouse given to a pane's program that's asked for it, as it asked
+	void forward int I, int B, int X, int Y, bool Press {
+		int Lx = X - Panes[I].X
+		int Ly = Y - Panes[I].Y
+		if Lx < 0 || Ly < 0 || Lx >= Panes[I].Cols || Ly >= Panes[I].Rows {
+			return
+		}
+		str Out
+		if Panes[I].S.MouseSgr {
+			Out = "\e[<" + B.text + ";" + (Lx + 1).text + ";" + (Ly + 1).text + (Press ? "M" : "m")
+		} else {
+			// (the old way: ESC [ M and three characters, each 32 on; let go is button 3)
+			int Code = Press ? B : 3
+			Out = "\e[M"
+			Out += (char)(32 + Code)
+			Out += (char)(33 + (Lx < 222 ? Lx : 222))
+			Out += (char)(33 + (Ly < 222 ? Ly : 222))
+		}
+		Panes[I].P.write Out
+	}
+
+	void mouse int B, int X, int Y, bool Press {
+		Dirty = true
+		Help = false
+		bool Motion = (B & 32) != 0
+		bool Wheel = (B & 64) != 0
+		int Button = B & 3
+		int I = pane_at X, Y
+		// the wheel: scrolled back (a full-screen program's screen: its arrows)
+		if Wheel {
+			if I < 0 {
+				return
+			}
+			if Panes[I].S.MouseMode != 0 {
+				forward I, B, X, Y, Press
+				return
+			}
+			bool Up = Button == 0
+			if Panes[I].S.Alt {
+				str Arrow = Up ? (Panes[I].S.AppCursor ? "\eOA" : "\e[A") : (Panes[I].S.AppCursor ? "\eOB" : "\e[B")
+				Panes[I].P.write Arrow.repeat(3)
+				return
+			}
+			Panes[I].scroll Up ? 3 : -3
+			return
+		}
+		if Motion {
+			if LineDrag != 0 {
+				tiling.drag_edge Space, LineDrag, LineAcross, LineAcross ? X - DragX : Y - DragY, 1
+				layout
+			} else if Selecting {
+				int S = index_of SelPane
+				if S >= 0 {
+					SelToRow = row_number S, Y
+					SelToCol = column S, X
+					HasSel = true
+				}
+			} else if I >= 0 && Panes[I].S.MouseMode >= 1002 {
+				forward I, B, X, Y, Press
+			}
+			return
+		}
+		if !Press {
+			if LineDrag != 0 {
+				LineDrag = 0
+			} else if Selecting {
+				Selecting = false
+				if HasSel && (SelToRow != SelFromRow || SelToCol != SelFromCol) {
+					copy_selection
+				} else {
+					HasSel = false
+				}
+			} else if I >= 0 && Panes[I].S.MouseMode != 0 {
+				forward I, B, X, Y, Press
+			}
+			return
+		}
+		// pressed
+		HasSel = false
+		if Button != 0 {
+			if I >= 0 && Panes[I].S.MouseMode != 0 {
+				forward I, B, X, Y, Press
+			}
+			return
+		}
+		if tab_at X, Y {
+			return
+		}
+		int Line = line_at X, Y
+		if Line != 0 {
+			LineDrag = Line
+			DragX = X
+			DragY = Y
+			tiling.hold Space
+			return
+		}
+		if I < 0 {
+			return
+		}
+		focus Panes[I].Id
+		if Panes[I].S.MouseMode != 0 {
+			forward I, B, X, Y, Press
+			return
+		}
+		Selecting = true
+		SelPane = Panes[I].Id
+		SelFromRow = row_number I, Y
+		SelFromCol = column I, X
+		SelToRow = SelFromRow
+		SelToCol = SelFromCol
+	}
+
+	// whether a cell of a pane is in what's chosen
+	bool chosen int Id, long Row, int Col const {
+		if !HasSel || Id != SelPane {
+			return false
+		}
+		bool Forward = SelFromRow < SelToRow || (SelFromRow == SelToRow && SelFromCol <= SelToCol)
+		long R1 = Forward ? SelFromRow : SelToRow
+		int C1 = Forward ? SelFromCol : SelToCol
+		long R2 = Forward ? SelToRow : SelFromRow
+		int C2 = Forward ? SelToCol : SelFromCol
+		if Row < R1 || Row > R2 {
+			return false
+		}
+		if Row == R1 && Col < C1 {
+			return false
+		}
+		if Row == R2 && Col > C2 {
+			return false
+		}
+		return true
+	}
+
+	// what's chosen, as text: copied to the terminal's clipboard (OSC 52) and kept for Ctrl+B ]
+	void copy_selection {
+		int I = index_of SelPane
+		if I < 0 {
+			return
+		}
+		bool Forward = SelFromRow < SelToRow || (SelFromRow == SelToRow && SelFromCol <= SelToCol)
+		long R1 = Forward ? SelFromRow : SelToRow
+		long R2 = Forward ? SelToRow : SelFromRow
+		str Text
+		for Row in R1 to R2 {
+			long Index = Row - Panes[I].S.Dropped
+			if Index < 0 || Index >= Panes[I].S.Lines.length {
+				continue
+			}
+			row L = Panes[I].S.Lines[Index].copy
+			str Line
+			for C in L.Chars.length {
+				if chosen SelPane, Row, (int)C {
+					Line += L.Chars[C].length > 0 ? L.Chars[C] : " "
+				}
+			}
+			// (the spaces at a row's end aren't the text's; a row that went on, no line end)
+			while Line.length > 0 && Line[Line.length - 1] == ' ' {
+				Line = Line[0 to Line.length - 2]
+			}
+			Text += Line
+			if Row < R2 && !L.Wrapped {
+				Text += "\n"
+			}
+		}
+		Copied = Text.copy
+		if Client >= 0 {
+			str Coded = bytes.from_str(Text).base64
+			Outbox += link.message 'O', "\e]52;c;" + Coded + "\a"
+		}
+	}
+
+	// what was copied, pasted into the focused pane (marked as pasted, if it asked)
+	void paste {
+		int I = index_of Focused
+		if I < 0 || Copied.length == 0 {
+			return
+		}
+		Panes[I].Back = 0
+		Panes[I].P.write Panes[I].S.Bracketed ? "\e[200~" + Copied + "\e[201~" : Copied.copy
 	}
 
 	// keys to the focused pane: its arrows as it wants them (ESC O A, when it's asked: vim)
@@ -462,6 +821,9 @@ object cabmux {
 		if I < 0 {
 			return
 		}
+		// (typing: back to the bottom, as it's printing; what's chosen let go)
+		Panes[I].Back = 0
+		HasSel = false
 		str Out = Keys.copy
 		if Panes[I].S.AppCursor {
 			Out = Out.replace("\e[A", "\eOA").replace("\e[B", "\eOB").replace("\e[C", "\eOC").replace "\e[D", "\eOD"
@@ -506,6 +868,10 @@ object cabmux {
 			layout
 		} else if Ch >= '1' && Ch <= '9' {
 			show_space (int)Ch - (int)'0'
+		} else if Ch == '[' {
+			Scrolling = true
+		} else if Ch == ']' {
+			paste
 		} else if Ch == 'd' {
 			detach "detached"
 		} else if Ch == '?' {
@@ -679,19 +1045,36 @@ object cabmux {
 		int Px = Panes[I].X
 		int Py = Panes[I].Y
 		int Pw = Panes[I].Cols
+		int Back = Panes[I].Back
+		int Id = Panes[I].Id
 		for R in Panes[I].Rows {
-			long Index = Panes[I].S.index_of R
+			long Index = Panes[I].S.index_of(R) - (long)Back
 			if Index < 0 || Index >= Panes[I].S.Lines.length {
 				continue
 			}
+			long Number = Panes[I].S.Dropped + Index
 			row Row = Panes[I].S.Lines[Index].copy
 			for C in Pw {
+				bool In = chosen Id, Number, (int)C
 				if C >= Row.Chars.length {
-					break
+					if In {
+						put Px + C, Py + R, " ", C_ON_ACCENT, C_ACCENT, 0
+					}
+					continue
 				}
 				str Cell = Row.Chars[C].length > 0 ? Row.Chars[C].copy : " "
-				put Px + C, Py + R, Cell, Row.Fg[C], Row.Bg[C], Row.Flags[C]
+				if In {
+					put Px + C, Py + R, Cell, C_ON_ACCENT, C_ACCENT, 0
+				} else {
+					put Px + C, Py + R, Cell, Row.Fg[C], Row.Bg[C], Row.Flags[C]
+				}
 			}
+		}
+		// scrolled back: how far, in its top corner
+		if Back > 0 {
+			str Said = " ↑ " + Back.text + " of " + Panes[I].most_back.text + " "
+			int Wide = (int)(Back.text.length + Panes[I].most_back.text.length) + 8
+			text Px + Pw - Wide, Py, Said, C_ON_ACCENT, C_ACCENT, Wide
 		}
 	}
 
@@ -787,6 +1170,9 @@ object cabmux {
 		if Next != 0 {
 			X = text(X, Y, Nexts[Next], C_ACCENT, C_BAR, 12) + 2
 		}
+		if Scrolling {
+			X = text(X, Y, "scrolling back: arrows, PgUp PgDn, g G, q", C_ACCENT, C_BAR, 44) + 2
+		}
 		// (plain letters: as long as it's wide)
 		str Right = (Prefix ? "Ctrl+B ...  " : "Ctrl+B ? keys  ") + Clock + " "
 		int Rw = (int)Right.length
@@ -794,7 +1180,7 @@ object cabmux {
 	}
 
 	void draw_help {
-		list str Keys = {"Enter  a new pane", "b v    the next beside, or below", "arrows the pane that way (h j k l)", "x      the pane closed", "w s    tabs, or stacked", "m      the master: half the screen", "z      the whole screen, and back", "+ -    bigger, smaller", "1 … 9  a workspace (Shift: moved there)", "d      detached (it carries on)", "Q      cabmux ended", "Ctrl+B Ctrl+B to the program"}
+		list str Keys = {"Enter  a new pane", "b v    the next beside, or below", "arrows the pane that way (h j k l)", "x      the pane closed", "w s    tabs, or stacked", "m      the master: half the screen", "z      the whole screen, and back", "+ -    bigger, smaller", "1 … 9  a workspace (Shift: moved there)", "[      scrolling back (q stops)", "]      what was copied, pasted", "d      detached (it carries on)", "Q      cabmux ended", "Ctrl+B Ctrl+B to the program"}
 		int Bw = 44
 		int Bh = (int)Keys.length + 4
 		int Bx = (W - Bw) / 2
@@ -866,7 +1252,8 @@ object cabmux {
 		}
 		str Out = "\e[?25l"
 		if Whole {
-			Out += "\e[0m\e[2J"
+			// (the mouse, told of as ESC [ < b ; x ; y: clicks, drags, the wheel)
+			Out += "\e[0m\e[2J\e[?1000h\e[?1002h\e[?1006h"
 		}
 		int CurF = -3
 		int CurB = -3
@@ -897,7 +1284,7 @@ object cabmux {
 		Out += "\e[0m"
 		// the cursor: the focused pane's, where its program has it
 		int I = index_of Focused
-		if I >= 0 && !Panes[I].Hidden && Panes[I].S.CursorShown && !Help {
+		if I >= 0 && !Panes[I].Hidden && Panes[I].S.CursorShown && !Help && Panes[I].Back == 0 {
 			int Cx = Panes[I].X + (Panes[I].S.X < Panes[I].Cols ? Panes[I].S.X : Panes[I].Cols - 1)
 			int Cy = Panes[I].Y + Panes[I].S.Y
 			Out += "\e[" + (Cy + 1).text + ";" + (Cx + 1).text + "H\e[?25h"
